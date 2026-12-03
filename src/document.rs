@@ -307,10 +307,43 @@ fn same_metadata(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     before.len() == after.len() && before.modified().ok() == after.modified().ok()
 }
 
+/// Overwrite an existing file in place. Used only when a replacing rename cannot
+/// keep the file's owner or cannot create a sibling temporary file: a non-root
+/// user editing a group-writable file owned by someone else, or a writable file
+/// in a read-only directory. Unlike the rename path this is not atomic; a failed
+/// write can leave the file truncated. The editor still holds the text and the
+/// recovery snapshot, and the error is reported, so the user can retry.
+fn write_in_place(
+    path: &Path,
+    before: &fs::Metadata,
+    write: &impl Fn(&mut dyn Write) -> io::Result<()>,
+    verify: &impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    verify()?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !same_metadata(before, &file.metadata()?) {
+        return Err(conflict());
+    }
+    file.set_len(0)?;
+    {
+        let mut writer = BufWriter::new(&file);
+        write(&mut writer)?;
+        writer.flush()?;
+    }
+    file.sync_all()
+}
+
 fn atomic_write(
     path: &Path,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-    verify: impl FnOnce() -> io::Result<()>,
+    write: impl Fn(&mut dyn Write) -> io::Result<()>,
+    verify: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = path
         .parent()
@@ -326,7 +359,17 @@ fn atomic_write(
         // Respect file permissions even when its containing directory is writable.
         fs::OpenOptions::new().write(true).open(path)?;
     }
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temp = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(temp) => temp,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            // The file itself was opened for writing above.
+            return match &metadata {
+                Some(before) => write_in_place(path, before, &write, &verify),
+                None => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     #[cfg(windows)]
     let acl = if metadata.is_some() {
         // Apply permissions before writing any document contents to the temporary file.
@@ -346,7 +389,13 @@ fn atomic_write(
         if file.metadata()?.uid() != meta.uid() || file.metadata()?.gid() != meta.gid() {
             use std::os::fd::AsRawFd;
             if unsafe { libc::fchown(file.as_raw_fd(), meta.uid(), meta.gid()) } != 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EPERM) {
+                    // Only root may give a file away. Renaming our copy over the
+                    // original would silently change its owner, so write in place.
+                    return write_in_place(path, meta, &write, &verify);
+                }
+                return Err(error);
             }
         }
         file.set_permissions(meta.permissions())?;
@@ -490,6 +539,31 @@ mod tests {
         let destination = doc.path.clone().unwrap();
         assert!(doc.save(&destination, "mine").is_err());
         assert_eq!(fs::read(&other).unwrap(), b"other");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn writable_file_in_read_only_directory_is_written_in_place() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory permissions
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note");
+        fs::write(&path, "original").unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let saved = doc.save(&path, "changed");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        saved.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed");
+        assert!(!doc.dirty("changed"));
+        // The in-place path still refuses to overwrite external changes.
+        fs::write(&path, "external").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let saved = doc.save(&path, "mine");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(saved.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
     }
 
     #[test]
