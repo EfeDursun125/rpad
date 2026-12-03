@@ -517,7 +517,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     scheduling::lower_priority();
     theme::prepare_sudo_display();
-    let recover = path.is_none() && std::env::var_os("RPAD_DISABLE_RECOVERY").is_none();
     let initial = if let Some(path) = path {
         Document::open(&path).unwrap_or_else(|error| {
             eprintln!("rpad: {}: {error}", path.display());
@@ -597,7 +596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     bind_editor(&ui, &state);
     let mut recovery = if std::env::var_os("RPAD_DISABLE_RECOVERY").is_none() {
-        match recovery::Session::start(&ui, &settings_path, recover) {
+        match recovery::Session::start(&ui, &settings_path) {
             Ok(session) => Some(session),
             Err(error) => {
                 eprintln!("rpad: recovery unavailable: {error}");

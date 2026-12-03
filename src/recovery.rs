@@ -11,6 +11,8 @@ use std::{
 };
 
 const SNAPSHOT: &str = "unsaved.txt";
+// The document path the snapshot belongs to; empty for an untitled document.
+const DOCUMENT: &str = "document-path";
 
 fn lock(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -39,26 +41,40 @@ fn lock(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn snapshot(directory: &Path, text: Option<&str>) -> io::Result<()> {
-    let path = directory.join(SNAPSHOT);
-    if let Some(text) = text {
-        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-        temp.write_all(text.as_bytes())?;
-        temp.as_file().sync_all()?;
-        temp.persist(path).map_err(|error| error.error)?;
+fn write_atomic(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(directory.join(name))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn snapshot(directory: &Path, content: Option<(&str, &str)>) -> io::Result<()> {
+    if let Some((text, document)) = content {
+        // Write the owner first, so a snapshot never belongs to an older path.
+        write_atomic(directory, DOCUMENT, document.as_bytes())?;
+        write_atomic(directory, SNAPSHOT, text.as_bytes())?;
     } else {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        remove(&directory.join(SNAPSHOT))?;
+        remove(&directory.join(DOCUMENT))?;
     }
     #[cfg(unix)]
     File::open(directory)?.sync_all()?;
     Ok(())
 }
 
-fn recover(directory: &Path) -> Option<(PathBuf, File, SharedString)> {
+/// Picks the newest orphaned snapshot. An untitled launch accepts any snapshot;
+/// a launch with a file only accepts snapshots taken for that same path.
+fn recover(directory: &Path, document: &str) -> Option<(PathBuf, File, SharedString)> {
     let entries = fs::read_dir(directory).ok()?;
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
@@ -77,6 +93,11 @@ fn recover(directory: &Path) -> Option<(PathBuf, File, SharedString)> {
         if !metadata.is_file() || metadata.len() > i32::MAX as u64 {
             continue;
         }
+        if !document.is_empty()
+            && fs::read_to_string(path.join(DOCUMENT)).ok().as_deref() != Some(document)
+        {
+            continue;
+        }
         candidates.push((metadata.modified().ok(), path, file));
     }
     candidates.sort_by_key(|entry| entry.0);
@@ -86,7 +107,7 @@ fn recover(directory: &Path) -> Option<(PathBuf, File, SharedString)> {
 }
 
 enum Message {
-    Snapshot(Option<SharedString>),
+    Snapshot(Option<(SharedString, SharedString)>),
     Finish,
 }
 
@@ -98,7 +119,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(ui: &AppWindow, settings: &Path, offer: bool) -> io::Result<Self> {
+    pub fn start(ui: &AppWindow, settings: &Path) -> io::Result<Self> {
         let base = settings
             .parent()
             .ok_or_else(|| io::Error::other("No configuration directory"))?
@@ -110,33 +131,40 @@ impl Session {
         let guard = lock(&directory.path().join("lock"), true)?;
         let directory = directory.keep();
 
-        let recovered = if offer {
-            recover(&base).and_then(|(path, file, text)| {
-                let answer = rfd::MessageDialog::new()
-                    .set_title("Recover unsaved text?")
-                    .set_description("RPad found a previous unsaved session. Restore its text as a new, unsaved document? The original file will not be overwritten.")
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show();
-                if answer == rfd::MessageDialogResult::Yes {
-                    ui.set_document_text(text);
-                    ui.invoke_edited();
-                    Some((path, file))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
+        let document = ui.get_document_path();
+        let recovered = recover(&base, &document).and_then(|(path, file, text)| {
+            let description = if document.is_empty() {
+                "RPad found a previous unsaved session. Restore its text as a new, unsaved document? No file is overwritten."
+            } else {
+                "RPad found unsaved changes to this file from a previous session. Restore them? Nothing is written to disk until you save."
+            };
+            let answer = rfd::MessageDialog::new()
+                .set_title("Recover unsaved text?")
+                .set_description(description)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer == rfd::MessageDialogResult::Yes {
+                ui.set_document_text(text);
+                ui.invoke_edited();
+                Some((path, file))
+            } else {
+                // Declined: discard it, otherwise every launch would ask again.
+                drop(file);
+                let _ = fs::remove_dir_all(path);
+                None
+            }
+        });
 
         let (sender, receiver) = mpsc::sync_channel::<Message>(1);
         let (errors, received_errors) = mpsc::channel();
         let worker = thread::spawn(move || {
             while let Ok(message) = receiver.recv() {
                 match message {
-                    Message::Snapshot(text) => {
-                        let text = text.as_ref().map(|text| text.as_str());
-                        if let Err(error) = snapshot(&directory, text) {
+                    Message::Snapshot(content) => {
+                        let content = content
+                            .as_ref()
+                            .map(|(text, document)| (text.as_str(), document.as_str()));
+                        if let Err(error) = snapshot(&directory, content) {
                             let _ = errors.send(error.to_string());
                         }
                     }
@@ -149,13 +177,17 @@ impl Session {
             }
         });
 
-        if ui.get_dirty() {
-            let _ = sender.try_send(Message::Snapshot(Some(ui.get_document_text())));
+        let current = |ui: &AppWindow| {
+            ui.get_dirty()
+                .then(|| (ui.get_document_text(), ui.get_document_path()))
+        };
+        if let Some(content) = current(ui) {
+            let _ = sender.try_send(Message::Snapshot(Some(content)));
         }
         let timer = slint::Timer::default();
         let weak = ui.as_weak();
         let tx = sender.clone();
-        let mut previous: Option<SharedString> = None;
+        let mut previous: Option<(SharedString, SharedString)> = None;
         timer.start(
             slint::TimerMode::Repeated,
             Duration::from_secs(2),
@@ -167,9 +199,11 @@ impl Session {
                     ui.set_status(format!("Recovery snapshot failed: {error}").into());
                     previous = None;
                 }
-                let next = ui.get_dirty().then(|| ui.get_document_text());
+                let next = current(&ui);
                 let unchanged = match (&previous, &next) {
-                    (Some(before), Some(after)) => same_snapshot(before, after),
+                    (Some(before), Some(after)) => {
+                        same_snapshot(&before.0, &after.0) && before.1 == after.1
+                    }
                     (None, None) => true,
                     _ => false,
                 };
@@ -210,13 +244,28 @@ mod tests {
         let path = base.path().join("session-test");
         fs::create_dir(&path).unwrap();
         let guard = lock(&path.join("lock"), true).unwrap();
-        snapshot(&path, Some("Türkçe 🦀\n")).unwrap();
-        assert!(recover(base.path()).is_none());
+        snapshot(&path, Some(("Türkçe 🦀\n", ""))).unwrap();
+        assert!(recover(base.path(), "").is_none());
         drop(guard);
-        let (_, guard, text) = recover(base.path()).unwrap();
+        let (_, guard, text) = recover(base.path(), "").unwrap();
         assert_eq!(text, "Türkçe 🦀\n");
         drop(guard);
         snapshot(&path, None).unwrap();
-        assert!(recover(base.path()).is_none());
+        assert!(recover(base.path(), "").is_none());
+    }
+
+    #[test]
+    fn file_launch_only_recovers_its_own_path() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("session-file");
+        fs::create_dir(&path).unwrap();
+        drop(lock(&path.join("lock"), true).unwrap());
+        snapshot(&path, Some(("changed", "/home/user/notes.txt"))).unwrap();
+        assert!(recover(base.path(), "/home/user/other.txt").is_none());
+        let (_, guard, text) = recover(base.path(), "/home/user/notes.txt").unwrap();
+        assert_eq!(text, "changed");
+        drop(guard);
+        // An untitled launch still offers any orphaned session.
+        assert!(recover(base.path(), "").is_some());
     }
 }
