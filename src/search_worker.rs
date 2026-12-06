@@ -1,4 +1,7 @@
-use crate::{edit::same_snapshot, search, AppWindow};
+use crate::{
+    edit::{clamp_offset, same_snapshot},
+    search, AppWindow,
+};
 use slint::{ComponentHandle, SharedString};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -57,15 +60,8 @@ impl Worker {
 
                 let result = match job.operation {
                     Operation::Find(backwards) => {
-                        let boundary = |offset: i32| {
-                            let mut offset = (offset.max(0) as usize).min(job.text.len());
-                            while !job.text.is_char_boundary(offset) {
-                                offset -= 1;
-                            }
-                            offset
-                        };
-                        let anchor = boundary(job.anchor);
-                        let cursor = boundary(job.cursor);
+                        let anchor = clamp_offset(&job.text, job.anchor);
+                        let cursor = clamp_offset(&job.text, job.cursor);
                         let (found, count) = cache.find(
                             job.text.clone(),
                             job.needle.clone(),

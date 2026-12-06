@@ -139,8 +139,8 @@ fn find(ui: &AppWindow, backwards: bool, cache: &mut search::SearchCache) {
         ui.set_search_status("Enter text".into());
         return;
     }
-    let cursor = (ui.get_cursor_offset().max(0) as usize).min(text.len());
-    let anchor = (ui.get_anchor_offset().max(0) as usize).min(text.len());
+    let cursor = edit::clamp_offset(&text, ui.get_cursor_offset());
+    let anchor = edit::clamp_offset(&text, ui.get_anchor_offset());
     let start = cursor.min(anchor);
     let end = cursor.max(anchor);
     let (found, count) = cache.find(text, needle.clone(), start, end, backwards);

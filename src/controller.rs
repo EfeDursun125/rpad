@@ -81,7 +81,10 @@ impl Controller {
             "about" => self.dialog(
                 3,
                 "RPad",
-                "A small, calm text editor, made for personal use.\n\n\n\nEfeDursun125\nVersion 0.1.7 · GPL-3.0-only\nRust · Slint · Material 3",
+                &format!(
+                    "A small, calm text editor, made for personal use.\n\n\n\nEfeDursun125\nVersion {} · GPL-3.0-only\nRust · Slint · Material 3",
+                    env!("CARGO_PKG_VERSION")
+                ),
             ),
             _ => {}
         }

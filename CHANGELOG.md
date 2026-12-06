@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Save hard-linked files in place instead of refusing, so every link keeps the new contents.
+- Remove abandoned recovery sessions that never wrote a snapshot.
+- Name the original file when an untitled launch offers its recovered text.
+- Snapshot documents of 8 MiB or more every 20 seconds instead of every two.
+- Keep search offsets on UTF-8 boundaries in the foreground path as well.
+- Apply the undo history limits after redo.
+- Take the About dialog's version from the package version.
+
 ## 0.1.7
 
 - Add a right-click editing menu and persistent installed-font picker with preview.

@@ -7,12 +7,15 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SNAPSHOT: &str = "unsaved.txt";
 // The document path the snapshot belongs to; empty for an untitled document.
 const DOCUMENT: &str = "document-path";
+// Rewriting and syncing a large document every two seconds keeps the disk busy.
+const LARGE_SNAPSHOT: usize = 8 * 1024 * 1024;
+const LARGE_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(20);
 
 fn lock(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -72,9 +75,18 @@ fn snapshot(directory: &Path, content: Option<(&str, &str)>) -> io::Result<()> {
     Ok(())
 }
 
+struct Recovered {
+    path: PathBuf,
+    guard: File,
+    text: SharedString,
+    /// The document path the snapshot was taken for; empty for an untitled one.
+    owner: String,
+}
+
 /// Picks the newest orphaned snapshot. An untitled launch accepts any snapshot;
 /// a launch with a file only accepts snapshots taken for that same path.
-fn recover(directory: &Path, document: &str) -> Option<(PathBuf, File, SharedString)> {
+/// Abandoned sessions that never wrote a snapshot are removed.
+fn recover(directory: &Path, document: &str) -> Option<Recovered> {
     let entries = fs::read_dir(directory).ok()?;
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
@@ -87,23 +99,34 @@ fn recover(directory: &Path, document: &str) -> Option<(PathBuf, File, SharedStr
         let Ok(file) = lock(&path.join("lock"), false) else {
             continue; // Another live window owns this session.
         };
-        let Ok(metadata) = fs::symlink_metadata(path.join(SNAPSHOT)) else {
-            continue;
+        let metadata = match fs::symlink_metadata(path.join(SNAPSHOT)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Crashed while the document was clean: nothing to restore.
+                drop(file);
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            }
+            Err(_) => continue,
         };
         if !metadata.is_file() || metadata.len() > i32::MAX as u64 {
             continue;
         }
-        if !document.is_empty()
-            && fs::read_to_string(path.join(DOCUMENT)).ok().as_deref() != Some(document)
-        {
+        let owner = fs::read_to_string(path.join(DOCUMENT)).unwrap_or_default();
+        if !document.is_empty() && owner != document {
             continue;
         }
-        candidates.push((metadata.modified().ok(), path, file));
+        candidates.push((metadata.modified().ok(), path, file, owner));
     }
     candidates.sort_by_key(|entry| entry.0);
-    let (_, path, file) = candidates.pop()?;
+    let (_, path, guard, owner) = candidates.pop()?;
     let text = fs::read_to_string(path.join(SNAPSHOT)).ok()?;
-    Some((path, file, text.into()))
+    Some(Recovered {
+        path,
+        guard,
+        text: text.into(),
+        owner,
+    })
 }
 
 enum Message {
@@ -132,15 +155,25 @@ impl Session {
         let directory = directory.keep();
 
         let document = ui.get_document_path();
-        let recovered = recover(&base, &document).and_then(|(path, file, text)| {
-            let description = if document.is_empty() {
-                "RPad found a previous unsaved session. Restore its text as a new, unsaved document? No file is overwritten."
+        let recovered = recover(&base, &document).and_then(|recovered| {
+            let Recovered {
+                path,
+                guard: file,
+                text,
+                owner,
+            } = recovered;
+            let description = if !document.is_empty() {
+                "RPad found unsaved changes to this file from a previous session. Restore them? Nothing is written to disk until you save.".to_owned()
+            } else if owner.is_empty() {
+                "RPad found a previous unsaved session. Restore its text as a new, unsaved document? No file is overwritten.".to_owned()
             } else {
-                "RPad found unsaved changes to this file from a previous session. Restore them? Nothing is written to disk until you save."
+                format!(
+                    "RPad found unsaved changes to {owner} from a previous session. Restore its text as a new, unsaved document? No file is overwritten; use Save as to choose where to keep it."
+                )
             };
             let answer = rfd::MessageDialog::new()
                 .set_title("Recover unsaved text?")
-                .set_description(description)
+                .set_description(&description)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             if answer == rfd::MessageDialogResult::Yes {
@@ -188,6 +221,7 @@ impl Session {
         let weak = ui.as_weak();
         let tx = sender.clone();
         let mut previous: Option<(SharedString, SharedString)> = None;
+        let mut last_sent = Instant::now();
         timer.start(
             slint::TimerMode::Repeated,
             Duration::from_secs(2),
@@ -207,8 +241,18 @@ impl Session {
                     (None, None) => true,
                     _ => false,
                 };
-                if !unchanged && tx.try_send(Message::Snapshot(next.clone())).is_ok() {
+                if unchanged {
+                    return;
+                }
+                // Throttle only rewrites of large text; clearing is always immediate.
+                let throttled = previous.is_some()
+                    && next
+                        .as_ref()
+                        .is_some_and(|(text, _)| text.len() >= LARGE_SNAPSHOT)
+                    && last_sent.elapsed() < LARGE_SNAPSHOT_INTERVAL;
+                if !throttled && tx.try_send(Message::Snapshot(next.clone())).is_ok() {
                     previous = next;
+                    last_sent = Instant::now();
                 }
             },
         );
@@ -247,9 +291,10 @@ mod tests {
         snapshot(&path, Some(("Türkçe 🦀\n", ""))).unwrap();
         assert!(recover(base.path(), "").is_none());
         drop(guard);
-        let (_, guard, text) = recover(base.path(), "").unwrap();
-        assert_eq!(text, "Türkçe 🦀\n");
-        drop(guard);
+        let recovered = recover(base.path(), "").unwrap();
+        assert_eq!(recovered.text, "Türkçe 🦀\n");
+        assert_eq!(recovered.owner, "");
+        drop(recovered);
         snapshot(&path, None).unwrap();
         assert!(recover(base.path(), "").is_none());
     }
@@ -262,10 +307,26 @@ mod tests {
         drop(lock(&path.join("lock"), true).unwrap());
         snapshot(&path, Some(("changed", "/home/user/notes.txt"))).unwrap();
         assert!(recover(base.path(), "/home/user/other.txt").is_none());
-        let (_, guard, text) = recover(base.path(), "/home/user/notes.txt").unwrap();
-        assert_eq!(text, "changed");
-        drop(guard);
-        // An untitled launch still offers any orphaned session.
-        assert!(recover(base.path(), "").is_some());
+        let recovered = recover(base.path(), "/home/user/notes.txt").unwrap();
+        assert_eq!(recovered.text, "changed");
+        drop(recovered);
+        // An untitled launch still offers any orphaned session, with its origin.
+        let recovered = recover(base.path(), "").unwrap();
+        assert_eq!(recovered.owner, "/home/user/notes.txt");
+    }
+
+    #[test]
+    fn abandoned_sessions_without_snapshots_are_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let empty = base.path().join("session-empty");
+        fs::create_dir(&empty).unwrap();
+        drop(lock(&empty.join("lock"), true).unwrap());
+        let live = base.path().join("session-live");
+        fs::create_dir(&live).unwrap();
+        let _guard = lock(&live.join("lock"), true).unwrap();
+        assert!(recover(base.path(), "").is_none());
+        assert!(!empty.exists());
+        // A live window's directory is never touched, even before its first snapshot.
+        assert!(live.exists());
     }
 }

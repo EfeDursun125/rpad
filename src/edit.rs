@@ -7,6 +7,15 @@ pub struct EditRange {
     pub new_end: usize,
 }
 
+/// Clamps a UI byte offset into `text` and moves it back to a UTF-8 boundary.
+pub fn clamp_offset(text: &str, offset: i32) -> usize {
+    let mut offset = (offset.max(0) as usize).min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
 pub fn same_snapshot(left: &SharedString, right: &SharedString) -> bool {
     left.len() == right.len() && left.as_ptr() == right.as_ptr()
 }
@@ -89,6 +98,16 @@ pub fn column(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_offset_stays_on_char_boundaries() {
+        let text = "aö🦀";
+        assert_eq!(clamp_offset(text, -5), 0);
+        assert_eq!(clamp_offset(text, 2), 1);
+        assert_eq!(clamp_offset(text, 4), 3);
+        assert_eq!(clamp_offset(text, 5), 3);
+        assert_eq!(clamp_offset(text, 100), text.len());
+    }
 
     #[test]
     fn differences_reconstruct_unicode_and_block_boundaries() {

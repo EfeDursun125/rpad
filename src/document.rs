@@ -308,9 +308,9 @@ fn same_metadata(before: &fs::Metadata, after: &fs::Metadata) -> bool {
 }
 
 /// Overwrite an existing file in place. Used only when a replacing rename cannot
-/// keep the file's owner or cannot create a sibling temporary file: a non-root
-/// user editing a group-writable file owned by someone else, or a writable file
-/// in a read-only directory. Unlike the rename path this is not atomic; a failed
+/// keep the file's owner, its hard links, or cannot create a sibling temporary
+/// file: a non-root user editing a group-writable file owned by someone else, a
+/// file with several hard links, or a writable file in a read-only directory. Unlike the rename path this is not atomic; a failed
 /// write can leave the file truncated. The editor still holds the text and the
 /// recovery snapshot, and the error is reported, so the user can retry.
 fn write_in_place(
@@ -350,14 +350,14 @@ fn atomic_write(
         .ok_or_else(|| io::Error::other("No parent directory"))?;
     let metadata = destination_metadata(path)?;
     if let Some(_meta) = &metadata {
-        #[cfg(unix)]
-        if _meta.nlink() > 1 {
-            return Err(io::Error::other(
-                "This file has hard links. Use Save as to avoid breaking its links.",
-            ));
-        }
         // Respect file permissions even when its containing directory is writable.
         fs::OpenOptions::new().write(true).open(path)?;
+        // Renaming a new file over one name of a hard-linked file would split it
+        // from its other names. Write in place so every link sees the new text.
+        #[cfg(unix)]
+        if _meta.nlink() > 1 {
+            return write_in_place(path, _meta, &write, &verify);
+        }
     }
     let mut temp = match tempfile::NamedTempFile::new_in(parent) {
         Ok(temp) => temp,
@@ -563,6 +563,25 @@ mod tests {
         let saved = doc.save(&path, "mine");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(saved.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hard_linked_file_is_saved_in_place_and_keeps_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note");
+        let link = dir.path().join("hard");
+        fs::write(&path, "original").unwrap();
+        fs::hard_link(&path, &link).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        doc.save(&path, "changed").unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "changed");
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
+        assert!(!doc.dirty("changed"));
+        // External changes through the other name are still detected.
+        fs::write(&link, "external").unwrap();
+        assert!(doc.save(&path, "mine").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "external");
     }
 

@@ -5,6 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MAX_UNDO_STEPS: usize = 200;
+const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Clone, Copy, Default)]
 pub struct Selection {
     pub anchor: i32,
@@ -85,17 +88,22 @@ impl History {
         } else {
             self.undo.push_back(change);
         }
-        // Bound history by both operations and retained text.
-        while self.undo.len() > 200 || (self.undo.len() > 1 && self.undo_bytes > 16 * 1024 * 1024) {
-            let removed = self.undo.pop_front().unwrap();
-            self.undo_bytes -= removed.removed.len() + removed.inserted.len();
-        }
+        self.trim();
         self.redo.clear();
         self.text = text;
         self.selection = selection;
         self.last_edit = now;
 
         Some(edit)
+    }
+    // Bound history by both operations and retained text.
+    fn trim(&mut self) {
+        while self.undo.len() > MAX_UNDO_STEPS
+            || (self.undo.len() > 1 && self.undo_bytes > MAX_UNDO_BYTES)
+        {
+            let removed = self.undo.pop_front().unwrap();
+            self.undo_bytes -= removed.removed.len() + removed.inserted.len();
+        }
     }
     pub fn step(&mut self, redo: bool) -> Option<(SharedString, Selection)> {
         let change = if redo {
@@ -115,6 +123,7 @@ impl History {
             self.selection = change.after;
             self.undo_bytes += change.removed.len() + change.inserted.len();
             self.undo.push_back(change);
+            self.trim();
         } else {
             text = self.text.replaced_range(
                 change.start..change.start + change.inserted.len(),
@@ -151,6 +160,34 @@ mod tests {
         assert_eq!(history.undo_bytes, 0);
         while history.step(true).is_some() {}
         assert_eq!(history.text, expected);
+        assert_eq!(
+            history.undo_bytes,
+            history
+                .undo
+                .iter()
+                .map(|change| change.removed.len() + change.inserted.len())
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn redo_respects_byte_bound() {
+        let mut history = History::new("".into());
+        let big = "x".repeat(MAX_UNDO_BYTES / 2 + 1);
+        history.record(big.as_str().into(), Selection::default());
+        history.step(false).unwrap();
+        // Fill the undo stack directly, since `record` would clear redo.
+        history.undo.push_back(Change {
+            start: 0,
+            removed: String::new(),
+            inserted: "y".repeat(MAX_UNDO_BYTES / 2 + 1),
+            before: Selection::default(),
+            after: Selection::default(),
+            single_line: true,
+        });
+        history.undo_bytes += MAX_UNDO_BYTES / 2 + 1;
+        history.step(true).unwrap();
+        assert!(history.undo_bytes <= MAX_UNDO_BYTES || history.undo.len() == 1);
         assert_eq!(
             history.undo_bytes,
             history
