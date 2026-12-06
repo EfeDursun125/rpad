@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.8
 
 - Save hard-linked files in place instead of refusing, so every link keeps the new contents.
 - Remove abandoned recovery sessions that never wrote a snapshot.

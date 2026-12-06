@@ -36,7 +36,7 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           if [[ "$EVENT" == workflow_run ]]; then
             # The requested release is a one-time automatic publication.
-            if [[ "$tag" != v0.1.7 ]] || gh release view "$tag" >/dev/null 2>&1; then
+            if [[ "$tag" != v0.1.8 ]] || gh release view "$tag" >/dev/null 2>&1; then
               echo 'build=false' >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -57,13 +57,13 @@ jobs:
       - run: python scripts/package-source.py
       - run: python scripts/collect-licenses.py
       - run: python scripts/package-windows.py
-      - run: Copy-Item target/release/rpad.exe dist/RPad-0.1.7-windows-x86_64.exe
+      - run: Copy-Item target/release/rpad.exe dist/RPad-0.1.8-windows-x86_64.exe
       - uses: actions/upload-artifact@v4
         with:
           name: RPad-windows-x86_64
           path: |
-            dist/RPad-0.1.7-windows-x86_64.zip
-            dist/RPad-0.1.7-windows-x86_64.exe
+            dist/RPad-0.1.8-windows-x86_64.zip
+            dist/RPad-0.1.8-windows-x86_64.exe
   appimage:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
@@ -85,15 +85,15 @@ jobs:
         run: |
           ./scripts/build-appdir.sh
           cp -r dist/licenses target/RPad.AppDir/usr/share/doc/rpad/
-          cp dist/*sources.tar.gz dist/RPad-0.1.7-source.tar.gz target/RPad.AppDir/usr/share/doc/rpad/
+          cp dist/*sources.tar.gz dist/RPad-0.1.8-source.tar.gz target/RPad.AppDir/usr/share/doc/rpad/
           ./scripts/build-appimage.sh
-          APPIMAGE_EXTRACT_AND_RUN=1 dist/RPad-0.1.7-x86_64.AppImage --version
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/RPad-0.1.8-x86_64.AppImage --version
       - uses: actions/upload-artifact@v4
         with:
           name: RPad-AppImage-x86_64
           path: |
-            dist/RPad-0.1.7-x86_64.AppImage
-            dist/RPad-0.1.7-source.tar.gz
+            dist/RPad-0.1.8-x86_64.AppImage
+            dist/RPad-0.1.8-source.tar.gz
             dist/third-party-sources.tar.gz
   release:
     needs: [prepare, windows, appimage]
@@ -127,8 +127,9 @@ jobs:
             'Linux: download the AppImage and mark it executable.' \
             'Windows: download the EXE, or use the ZIP for the installer, notices and source.' \
             '' \
-            'Adds the right-click editing menu, persistent font picker and multi-language Tree-sitter syntax highlighting.' \
-            'Adds background search and highlighting, bounded piece-table editing, crash recovery and Linux/Windows ACL preservation.' \
+            'Saves hard-linked files in place so every link keeps the new contents.' \
+            'Cleans up abandoned recovery sessions, names the source file of recovered text and snapshots large documents less often.' \
+            'Fixes undo limits after redo and keeps search offsets on UTF-8 boundaries.' \
             'Built with optimization level 3, fat LTO and one codegen unit.' \
             > release-notes.md
           if gh release view "$tag" >/dev/null 2>&1; then
