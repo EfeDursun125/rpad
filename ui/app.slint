@@ -20,6 +20,9 @@ export global Theme {
 component StatusLabel inherits Rectangle {
     in property <string> text;
     in property <color> text-color: Theme.muted;
+    // The last label aligns right: a Text's preferred width is rounded up, so
+    // left-aligned text would end short of the bar's margin.
+    in property <TextHorizontalAlignment> align: left;
     preferred-width: label.preferred-width;
     min-width: 0px;
     label := Text {
@@ -29,6 +32,7 @@ component StatusLabel inherits Rectangle {
         width: parent.width;
         height: parent.height;
         y: -1.5px;
+        horizontal-alignment: root.align;
         vertical-alignment: center;
         overflow: elide;
     }
@@ -46,12 +50,21 @@ component Action inherits Rectangle {
     in property <bool> filled: false;
     in property <bool> active: false;
     in property <bool> enabled: true;
+    in property <length> box-h: 36px;
+    // Side bearings of the label's first and last letter (Noto Sans at 13px):
+    // a Text box is advance-wide, so its ink starts and ends inside it.
+    in property <length> ink-l;
+    in property <length> ink-r;
+    // ui-polish §4: the visible side gap equals the visible gap above the capitals.
+    out property <length> px: (root.box-h - caption.font-metrics.cap-height) / 2;
     callback clicked;
-    min-width: root.menu-row ? 0px : caption.preferred-width + 28px;
-    min-height: 36px;
-    preferred-height: 36px;
-    max-height: 36px;
-    preferred-width: caption.preferred-width + 28px;
+    // Whole pixels, so the pill's edges stay sharp (ui-polish §5).
+    private property <length> fit-w: round((caption.preferred-width - root.ink-l - root.ink-r) / 1px + 2 * root.px / 1px) * 1px;
+    min-width: root.menu-row ? 0px : root.fit-w;
+    min-height: root.box-h;
+    preferred-height: root.box-h;
+    max-height: root.box-h;
+    preferred-width: root.fit-w;
     horizontal-stretch: root.menu-row ? 1 : 0;
     vertical-stretch: 0;
     border-radius: 8px;
@@ -68,9 +81,9 @@ component Action inherits Rectangle {
         visible: root.reserve-check;
     }
     caption := Text {
-        x: root.menu-row ? (root.reserve-check ? 36px : 12px) : 0px;
+        x: root.menu-row ? (root.reserve-check ? 36px : 12px) : (root.ink-r - root.ink-l) / 2;
         y: 0px; height: parent.height;
-        width: parent.width - self.x - (root.menu-row ? 12px : 0px) - (root.shortcut == "" ? 0px : key-label.preferred-width + 16px);
+        width: root.menu-row ? parent.width - self.x - 12px - (root.shortcut == "" ? 0px : key-label.preferred-width + 16px) : parent.width;
         text: root.label;
         color: root.filled ? Theme.on-accent : Theme.text;
         font-size: 13px;
@@ -92,8 +105,7 @@ component Action inherits Rectangle {
 }
 
 component MenuTab inherits Action {
-    min-width: 56px; max-width: 56px;
-    min-height: 28px; preferred-height: 28px; max-height: 28px;
+    box-h: 28px;
 }
 
 component MenuAction inherits Action {
@@ -108,12 +120,16 @@ component Field inherits Rectangle {
     min-height: 40px;
     background: Theme.surface;
     border-radius: 8px;
+    max-height: 40px;
     border-width: input.has-focus ? 2px : 1px;
     border-color: input.has-focus ? Theme.accent : Theme.outline;
+    animate border-color { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
     forward-focus: input;
+    // ui-polish §4: text starts as far from the edge as the capitals sit from the top.
+    property <length> px: (40px - hint.font-metrics.cap-height) / 2;
     Rectangle {
-        x: 12px; y: 0px; width: parent.width - 24px; height: parent.height; clip: true;
-        Text { x: 0px; y: 0px; width: parent.width; height: parent.height; horizontal-alignment: left; text: root.text == "" ? root.placeholder-text : ""; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+        x: root.px; y: 0px; width: parent.width - 2 * root.px; height: parent.height; clip: true;
+        hint := Text { x: 0px; y: 0px; width: parent.width; height: parent.height; horizontal-alignment: left; text: root.text == "" ? root.placeholder-text : ""; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
         input := TextInput {
             width: max(parent.width, self.preferred-width);
             height: parent.height;
@@ -267,8 +283,58 @@ export component AppWindow inherits Window {
         if command == "select-all" { editor.select-all(); }
         editor.focus(); root.menu = 0;
     }
+    // ui-polish §3: hovering another tab moves the open menu there, except
+    // while the pointer travels toward the open panel. The safe area is the
+    // hull of the last pointer position and the panel's four corners; once
+    // the pointer rests for 50 ms the tab under it wins.
+    private property <length> menu-x: root.menu == 1 ? file-tab.x : root.menu == 2 ? edit-tab.x : view-tab.x;
+    private property <length> menu-h;
+    private property <length> hover-x;
+    private property <length> hover-y;
+    private property <bool> hover-known;
+    private property <int> hover-tab;
+    private property <bool> scrim-hover;
+    changed menu => { if root.menu == 0 { root.hover-known = false; hover-timer.running = false; } }
+    pure function tab-at(x: length, y: length) -> int {
+        if y < 4px || y >= 32px { return 0; }
+        if x >= file-tab.x && x < file-tab.x + file-tab.width { return 1; }
+        if x >= edit-tab.x && x < edit-tab.x + edit-tab.width { return 2; }
+        if x >= view-tab.x && x < view-tab.x + view-tab.width { return 3; }
+        return 0;
+    }
+    // q is inside the hull of p and the panel when the ray from p through q,
+    // continued past q, enters the panel (slab test over s >= 1).
+    pure function in-safe-area(fx: length, fy: length, qx: length, qy: length) -> bool {
+        let far = 1000000;
+        let x0 = (root.menu-x - fx) / 1px; let x1 = (root.menu-x + 260px - fx) / 1px;
+        let y0 = (36px - fy) / 1px; let y1 = (36px + root.menu-h - fy) / 1px;
+        let dx = (qx - fx) / 1px; let dy = (qy - fy) / 1px;
+        let ax = dx == 0 ? (x0 <= 0 && x1 >= 0 ? -far : far) : min(x0 / dx, x1 / dx);
+        let bx = dx == 0 ? far : max(x0 / dx, x1 / dx);
+        let ay = dy == 0 ? (y0 <= 0 && y1 >= 0 ? -far : far) : min(y0 / dy, y1 / dy);
+        let by = dy == 0 ? far : max(y0 / dy, y1 / dy);
+        return max(1, ax, ay) <= min(bx, by);
+    }
+    function hover-switch() {
+        if root.scrim-hover && root.hover-tab != 0 && root.menu >= 1 && root.menu <= 3 { root.menu = root.hover-tab; }
+    }
+    function menu-pointer-moved(x: length, y: length) {
+        // The first move after opening has no earlier point; treat it as safe.
+        let safe = !root.hover-known || root.in-safe-area(root.hover-x, root.hover-y, x, y);
+        root.hover-x = x; root.hover-y = y; root.hover-known = true;
+        root.hover-tab = root.tab-at(x, y);
+        if safe { hover-timer.running = true; hover-timer.restart(); } else { hover-timer.running = false; root.hover-switch(); }
+    }
+    hover-timer := Timer { interval: 50ms; running: false; triggered => { self.running = false; root.hover-switch(); } }
+
     public function toggle-find() { if root.find-open { root.find-open = false; editor.focus(); } else { root.open-find(); } }
-    public function open-find() { root.find-open = true; root.menu = 0; search.focus(); }
+    public function open-find() { root.find-open = true; root.menu = 0; root.search-focus-pending = true; root.focus-search-when-shown(); }
+    // Slint drops focus from a clipped-away item on the next key event (the
+    // Ctrl+F release), so focus the field once the opening bar uncovers it.
+    private property <bool> search-focus-pending;
+    function focus-search-when-shown() {
+        if root.search-focus-pending && find-bar.height > 8px { root.search-focus-pending = false; search.focus(); }
+    }
 
     Timer {
         interval: 600ms;
@@ -304,31 +370,49 @@ export component AppWindow inherits Window {
                 height: 36px; background: Theme.container;
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px; spacing: 4px;
-                    MenuTab { label: "File"; active: root.menu == 1; clicked => { root.menu = root.menu == 1 ? 0 : 1; } }
-                    MenuTab { label: "Edit"; active: root.menu == 2; clicked => { root.menu = root.menu == 2 ? 0 : 2; } }
-                    MenuTab { label: "View"; active: root.menu == 3; clicked => { root.menu = root.menu == 3 ? 0 : 3; } }
+                    file-tab := MenuTab { label: "File"; ink-l: 1.26px; ink-r: 0.66px; active: root.menu == 1; clicked => { root.menu = root.menu == 1 ? 0 : 1; } }
+                    edit-tab := MenuTab { label: "Edit"; ink-l: 1.26px; ink-r: 0.29px; active: root.menu == 2; clicked => { root.menu = root.menu == 2 ? 0 : 2; } }
+                    view-tab := MenuTab { label: "View"; ink-r: 0.14px; active: root.menu == 3; clicked => { root.menu = root.menu == 3 ? 0 : 3; } }
                     Rectangle { horizontal-stretch: 1; }
-                    MenuTab { label: "Find"; active: root.find-open; clicked => { root.toggle-find(); } }
+                    MenuTab { label: "Find"; ink-l: 1.26px; ink-r: 1.1px; active: root.find-open; clicked => { root.toggle-find(); } }
                 }
             }
-            Rectangle {
-                visible: root.find-open;
+            // One 8px margin and gutter on every side; slides open under the menu bar.
+            find-bar := Rectangle {
+                visible: root.find-open || self.height > 0px;
                 height: root.find-open ? 104px : 0px; background: Theme.container;
+                animate height { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+                changed height => { root.focus-search-when-shown(); }
+                clip: true;
                 VerticalLayout {
-                    padding: 8px; padding-left: 16px; padding-right: 16px; spacing: 6px;
+                    y: 0px; height: 104px;
+                    padding: 8px; spacing: 8px;
                     HorizontalLayout {
                         spacing: 8px;
                         search := Field { placeholder-text: "Find in document"; accepted => { root.find-next(false); } }
-                        Text { text: root.search-status; color: Theme.muted; font-size: 11px; vertical-alignment: center; min-width: 72px; }
-                        Action { label: "Previous"; clicked => { root.find-next(true); } }
-                        Action { label: "Next"; clicked => { root.find-next(false); } }
-                        Action { label: "Close"; clicked => { root.find-open = false; editor.focus(); } }
+                        // Both rows end their fields at the same x.
+                        Rectangle {
+                            width: max(find-actions.preferred-width, replace-actions.preferred-width);
+                            find-actions := HorizontalLayout {
+                                spacing: 8px; alignment: end;
+                                Text { text: root.search-status; color: Theme.muted; font-size: 11px; vertical-alignment: center; min-width: 72px; }
+                                Action { box-h: 40px; label: "Previous"; ink-l: 1.26px; ink-r: 0.58px; clicked => { root.find-next(true); } }
+                                Action { box-h: 40px; label: "Next"; ink-l: 1.26px; ink-r: 0.29px; clicked => { root.find-next(false); } }
+                                Action { box-h: 40px; label: "Close"; ink-l: 0.79px; ink-r: 0.66px; clicked => { root.find-open = false; editor.focus(); } }
+                            }
+                        }
                     }
                     HorizontalLayout {
                         spacing: 8px;
                         replacement := Field { placeholder-text: "Replace with"; accepted => { root.replace-text(false); } }
-                        Action { label: "Replace"; clicked => { root.replace-text(false); } }
-                        Action { label: "Replace all"; clicked => { root.replace-text(true); } }
+                        Rectangle {
+                            width: max(find-actions.preferred-width, replace-actions.preferred-width);
+                            replace-actions := HorizontalLayout {
+                                spacing: 8px; alignment: end;
+                                Action { box-h: 40px; label: "Replace"; ink-l: 1.26px; ink-r: 0.66px; clicked => { root.replace-text(false); } }
+                                Action { box-h: 40px; label: "Replace all"; ink-l: 1.26px; ink-r: 1.1px; clicked => { root.replace-text(true); } }
+                            }
+                        }
                     }
                 }
             }
@@ -452,26 +536,53 @@ export component AppWindow inherits Window {
                 height: 28px;
                 vertical-stretch: 0;
                 background: Theme.container;
+                // Same text margin as the menu bar: tab padding plus the tab's side gap.
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
+                    // Less the usual side bearing of the first and last letter at 11px
+                    // ("Ready" 1.07, "Wrap" 0.6), so the ink lines up with File and Find.
+                    padding-left: 8px + file-tab.px - 1px;
+                    padding-right: 8px + file-tab.px - 0.6px;
                     spacing: 18px;
                     ready-label := StatusLabel { text: root.status; horizontal-stretch: 1; }
                     StatusLabel { text: root.position-label; horizontal-stretch: 0; }
                     StatusLabel { text: root.format-label; horizontal-stretch: 0; }
-                    StatusLabel { text: root.wrap-lines ? "Wrap" : "No wrap"; text-color: Theme.accent; horizontal-stretch: 0; }
+                    StatusLabel { text: root.wrap-lines ? "Wrap" : "No wrap"; text-color: Theme.accent; align: right; horizontal-stretch: 0; }
                 }
             }
         }
-        if root.menu != 0: TouchArea { clicked => { root.menu = 0; } }
+        if root.menu != 0: TouchArea {
+            clicked => { root.menu = 0; }
+            // Over the open panel the rows take the pointer, so a switch still
+            // waiting for its 50 ms is dropped there.
+            changed has-hover => { root.scrim-hover = self.has-hover; if !self.has-hover { hover-timer.running = false; } }
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.move && root.menu >= 1 && root.menu <= 3 {
+                    // A move here means the pointer is over the scrim, even before
+                    // the deferred has-hover change has run.
+                    root.scrim-hover = true;
+                    root.menu-pointer-moved(self.mouse-x, self.mouse-y);
+                }
+            }
+        }
         if root.menu != 0: Rectangle {
-            x: root.menu == 4 ? max(0px, min(root.context-x, root.width - self.width - 4px)) : 8px + (root.menu - 1) * 60px;
-            y: root.menu == 4 ? max(0px, min(root.context-y, root.height - self.height - 4px)) : 36px;
+            x: root.menu == 4 ? max(0px, min(root.context-x, root.width - self.width - 4px)) : root.menu-x;
+            y: (root.menu == 4 ? max(0px, min(root.context-y, root.height - self.height - 4px)) : 36px) - (1 - self.reveal) * 4px;
             width: 260px;
-            height: root.menu == 1 ? 204px : 280px;
-            background: Theme.container; border-radius: 10px;
+            height: menu-rows.preferred-height;
+            // ui-polish §1: radius 16 with 8 padding keeps the 8px rows concentric.
+            // A menu hanging from the bar shares its colour, so its top corners
+            // stay square and it reads as one surface (no notches at the join).
+            background: Theme.container; border-radius: 16px;
+            border-top-left-radius: root.menu == 4 ? 16px : 0px;
+            border-top-right-radius: root.menu == 4 ? 16px : 0px;
             border-width: 0px;
-            VerticalLayout {
+            // ui-polish §2: fade in and settle 4px instead of popping.
+            private property <float> reveal: 0;
+            animate reveal { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+            opacity: self.reveal;
+            init => { self.reveal = 1; root.menu-h = self.height; }
+            changed height => { root.menu-h = self.height; }
+            menu-rows := VerticalLayout {
                 padding: 8px; spacing: 2px;
                 if root.menu == 1: MenuAction { label: "New"; shortcut: "Ctrl + N"; clicked => { root.action("new"); } }
                 if root.menu == 1: MenuAction { label: "Open…"; shortcut: "Ctrl + O"; clicked => { root.action("open"); } }
@@ -506,8 +617,8 @@ export component AppWindow inherits Window {
             Rectangle {
                 width: min(parent.width - 32px, 460px);
                 height: 300px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
+                x: floor((parent.width - self.width) / 2 / 1px) * 1px;
+                y: floor((parent.height - self.height) / 2 / 1px) * 1px;
                 background: Theme.container; border-radius: 16px;
                 VerticalLayout {
                     padding: 24px; spacing: 12px;
@@ -543,6 +654,9 @@ export component AppWindow inherits Window {
     }
     modal := FocusScope {
         visible: root.dialog-kind > 0;
+        // ui-polish §2: the scrim fades in and the card settles 8px.
+        private property <float> reveal: root.dialog-kind > 0 ? 1 : 0;
+        animate reveal { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
         key-pressed(event) => {
             if event.text == Key.Escape { root.dialog-response("cancel"); }
             if event.text == Key.Return { root.dialog-response(root.dialog-kind == 1 ? "save" : "close"); }
@@ -550,16 +664,19 @@ export component AppWindow inherits Window {
         }
         Rectangle {
             background: #0008;
+            opacity: modal.reveal;
             TouchArea {}
             Rectangle {
                 width: min(parent.width - 32px, 440px);
-                height: root.dialog-kind == 1 ? 236px : 252px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
+                x: floor((parent.width - self.width) / 2 / 1px) * 1px;
+                // ui-polish §5: as tall as its content, no empty band above the buttons.
+                // Whole pixels; the body takes the rounding so the buttons stay 24 from the bottom.
+                height: ceil(dialog-rows.preferred-height / 1px) * 1px;
+                y: floor((parent.height - self.height) / 2 / 1px) * 1px + (1 - modal.reveal) * 8px;
                 background: Theme.container;
                 border-radius: 16px;
                 border-width: 0px;
-                VerticalLayout {
+                dialog-rows := VerticalLayout {
                     padding: 24px; spacing: 16px;
                     Rectangle {
                         vertical-stretch: 0;
