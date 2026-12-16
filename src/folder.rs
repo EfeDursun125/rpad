@@ -45,6 +45,8 @@ pub struct Tree {
 
 impl Tree {
     pub fn open(&mut self, root: PathBuf) {
+        // Canonical, like a loaded document's path, so the two compare equal.
+        let root = fs::canonicalize(&root).unwrap_or(root);
         self.entries = list(&root, 0);
         self.root = Some(root);
     }
@@ -123,8 +125,15 @@ fn ignored_names(root: &Path) -> Vec<String> {
 }
 
 /// Case-insensitive search for `needle` in the text files under `root`.
+/// `open` is the document in the editor: its unsaved text is searched in
+/// place of the file on disk, so results match what a replace will change.
 /// `cancelled` is polled between files so a newer search can take over.
-pub fn search(root: &Path, needle: &str, cancelled: &dyn Fn() -> bool) -> (Vec<Hit>, bool) {
+pub fn search(
+    root: &Path,
+    needle: &str,
+    open: Option<(&Path, &str)>,
+    cancelled: &dyn Fn() -> bool,
+) -> (Vec<Hit>, bool) {
     let mut hits = Vec::new();
     if needle.is_empty() {
         return (hits, false);
@@ -148,28 +157,35 @@ pub fn search(root: &Path, needle: &str, cancelled: &dyn Fn() -> bool) -> (Vec<H
             if cancelled() {
                 return (hits, false);
             }
-            if fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_FILE) {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else { continue };
-            if bytes[..bytes.len().min(8192)].contains(&0) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let loaded;
+            let text = match open {
+                Some((open, text)) if is_same(&path, open) => text,
+                _ => {
+                    if fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_FILE) {
+                        continue;
+                    }
+                    let Ok(bytes) = fs::read(&path) else { continue };
+                    if bytes[..bytes.len().min(8192)].contains(&0) {
+                        continue;
+                    }
+                    loaded = String::from_utf8_lossy(&bytes).into_owned();
+                    loaded.strip_prefix('\u{feff}').unwrap_or(&loaded)
+                }
+            };
             for (n, line) in text.split('\n').enumerate() {
                 let line = line.strip_suffix('\r').unwrap_or(line);
-                let Some(start) = find_ignore_case(line, &lower) else { continue };
-                if hits.len() == MAX_HITS {
-                    return (hits, true);
+                for (start, end) in matches(line, needle, &lower) {
+                    if hits.len() == MAX_HITS {
+                        return (hits, true);
+                    }
+                    hits.push(Hit {
+                        path: path.clone(),
+                        line: n + 1,
+                        start,
+                        end,
+                        preview: preview(line, start),
+                    });
                 }
-                hits.push(Hit {
-                    path: path.clone(),
-                    line: n + 1,
-                    start,
-                    end: start + match_len(&line[start..], needle),
-                    preview: preview(line, start),
-                });
             }
         }
     }
@@ -190,6 +206,101 @@ fn preview(line: &str, start: usize) -> String {
         line[trimmed..].to_string()
     };
     text.chars().take(200).collect()
+}
+
+/// Whether two paths name the same file; `open` is already canonical.
+pub fn is_same(path: &Path, open: &Path) -> bool {
+    path == open
+        || (path.file_name() == open.file_name()
+            && fs::canonicalize(path).is_ok_and(|path| path == open))
+}
+
+/// Byte ranges of the non-overlapping matches in one line, left to right.
+fn matches(line: &str, needle: &str, lower: &str) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(relative) = find_ignore_case(&line[from..], lower) {
+        let start = from + relative;
+        let end = start + match_len(&line[start..], needle);
+        found.push((start, end));
+        // An empty match cannot happen (needle is never empty), but never loop.
+        from = end.max(start + 1);
+        while from < line.len() && !line.is_char_boundary(from) {
+            from += 1;
+        }
+        if from >= line.len() {
+            break;
+        }
+    }
+    found
+}
+
+/// Replaces the matches the search would list in `text`: every one, or only
+/// the one at `only` (1-based line, byte column). Lines keep their endings.
+/// Returns the new text and how many matches were replaced.
+pub fn replace_text(
+    text: &str,
+    needle: &str,
+    replacement: &str,
+    only: Option<(usize, usize)>,
+) -> (String, usize) {
+    let lower = needle.to_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0;
+    for (n, chunk) in text.split_inclusive('\n').enumerate() {
+        let body = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = body.strip_suffix('\r').unwrap_or(body);
+        let mut last = 0;
+        for (start, end) in matches(line, needle, &lower) {
+            if only.is_some_and(|only| only != (n + 1, start)) {
+                continue;
+            }
+            out.push_str(&line[last..start]);
+            out.push_str(replacement);
+            last = end;
+            count += 1;
+        }
+        out.push_str(&chunk[last..]);
+    }
+    (out, count)
+}
+
+/// What a replace on disk changed: each file as saved and its text before,
+/// so the change can be put back while nobody else has touched the file.
+pub type Undo = Vec<(crate::document::Document, slint::SharedString)>;
+
+/// Replaces matches in a file on disk the way saving it in the editor would:
+/// encoding, BOM and line endings are kept, and the write is refused if the
+/// file changes between reading and writing.
+pub fn replace_in_file(
+    path: &Path,
+    needle: &str,
+    replacement: &str,
+    only: Option<(usize, usize)>,
+) -> std::io::Result<Option<(crate::document::Document, slint::SharedString, usize)>> {
+    let mut document = crate::document::Document::open(path)?;
+    let before = document.text.clone();
+    let (text, count) = replace_text(&before, needle, replacement, only);
+    if count == 0 {
+        return Ok(None);
+    }
+    let destination = document.path.clone().unwrap_or_else(|| path.to_path_buf());
+    document.save_snapshot(&destination, text.into())?;
+    Ok(Some((document, before, count)))
+}
+
+/// Puts files back as they were before a replace. A file that changed since
+/// is left alone. Returns how many were restored and how many were skipped.
+pub fn undo(changes: Undo) -> (usize, usize) {
+    let (mut restored, mut skipped) = (0, 0);
+    for (mut document, before) in changes {
+        let Some(path) = document.path.clone() else { continue };
+        match document.save_snapshot(&path, before) {
+            Ok(()) => restored += 1,
+            Err(_) => skipped += 1,
+        }
+    }
+    (restored, skipped)
 }
 
 fn find_ignore_case(line: &str, lower: &str) -> Option<usize> {
@@ -261,7 +372,7 @@ mod tests {
         fs::write(dir.path().join("target/out.txt"), "needle").unwrap();
         fs::write(dir.path().join("bin.dat"), b"needle\0").unwrap();
         fs::write(dir.path().join("src/a.rs"), "\u{feff}one\r\n  let Needle = 1;\r\n").unwrap();
-        let (hits, more) = search(dir.path(), "needle", &|| false);
+        let (hits, more) = search(dir.path(), "needle", None, &|| false);
         assert!(!more);
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].line, hits[0].start, hits[0].end), (2, 6, 12));
@@ -269,12 +380,49 @@ mod tests {
         let loaded = "one\n  let Needle = 1;\n";
         let at = offset(loaded, 2, 6);
         assert_eq!(&loaded[at..at + 6], "Needle");
-        let (hits, _) = search(dir.path(), "ÄB", &|| false);
+        let (hits, _) = search(dir.path(), "ÄB", None, &|| false);
         assert!(hits.is_empty());
         fs::write(dir.path().join("u.txt"), "xx äb yy").unwrap();
-        let (hits, _) = search(dir.path(), "ÄB", &|| false);
+        let (hits, _) = search(dir.path(), "ÄB", None, &|| false);
         assert_eq!((hits[0].start, hits[0].end), (3, 6));
         let long = "    let first_argument_value = needle;";
         assert_eq!(preview(long, long.find("needle").unwrap()), "…ent_value = needle;");
+    }
+
+    #[test]
+    fn replace_keeps_line_endings_and_targets_one_match() {
+        let text = "one Needle needle\r\ntwo\nneedle";
+        assert_eq!(replace_text(text, "needle", "x", None), ("one x x\r\ntwo\nx".into(), 3));
+        assert_eq!(replace_text(text, "needle", "x", Some((1, 11))), ("one Needle x\r\ntwo\nneedle".into(), 1));
+        // A stale position replaces nothing instead of the wrong text.
+        assert_eq!(replace_text(text, "needle", "x", Some((2, 0))).1, 0);
+        assert_eq!(replace_text("ÄBäb", "äb", "-", None), ("--".into(), 2));
+    }
+
+    #[test]
+    fn replace_on_disk_lists_every_match_and_undoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "\u{feff}a Foo foo\r\nfoo\r\n").unwrap();
+        let (hits, _) = search(dir.path(), "foo", None, &|| false);
+        assert_eq!(hits.iter().map(|h| (h.line, h.start)).collect::<Vec<_>>(), [(1, 2), (1, 6), (2, 0)]);
+        let canonical = fs::canonicalize(&file).unwrap();
+        let (hits, _) = search(dir.path(), "foo", Some((&canonical, "unsaved foo")), &|| false);
+        assert_eq!((hits.len(), hits[0].start), (1, 8));
+
+        let (document, before, count) = replace_in_file(&file, "foo", "bar", None).unwrap().unwrap();
+        assert_eq!(count, 3);
+        let change = (document, before);
+        assert_eq!(fs::read(&file).unwrap(), "\u{feff}a bar bar\r\nbar\r\n".as_bytes());
+        assert!(replace_in_file(&file, "foo", "bar", None).unwrap().is_none());
+        assert_eq!(undo(vec![change]), (1, 0));
+        assert_eq!(fs::read(&file).unwrap(), "\u{feff}a Foo foo\r\nfoo\r\n".as_bytes());
+
+        // A file edited after the replace is not overwritten by undo.
+        let (document, before, _) = replace_in_file(&file, "foo", "bar", Some((2, 0))).unwrap().unwrap();
+        let change = (document, before);
+        fs::write(&file, "edited").unwrap();
+        assert_eq!(undo(vec![change]), (0, 1));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
     }
 }

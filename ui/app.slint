@@ -152,16 +152,41 @@ component Field inherits Rectangle {
 }
 
 // One row of the folder sidebar: a file, a folder, or a search result.
+// A small accent text button for the sidebar's result rows and status line.
+component LinkButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    // Matches StatusLabel's nudge when it sits in the status bar.
+    in property <length> text-y;
+    out property <bool> has-hover: link-touch.has-hover;
+    callback clicked;
+    width: label.preferred-width;
+    label := Text {
+        y: root.text-y; width: parent.width; height: parent.height;
+        // Right-aligned: the preferred width is rounded up, and the text should
+        // end exactly where the result numbers do.
+        text: root.text; font-size: 11px; font-weight: 600; vertical-alignment: center; horizontal-alignment: right;
+        color: link-touch.pressed ? Theme.accent.with-alpha(0.7) : link-touch.has-hover ? Theme.text : Theme.accent;
+        animate color { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+    }
+    link-touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// One row of the folder sidebar: a file, a folder, or a search result.
 component SidebarItem inherits Rectangle {
     in property <SideRow> item;
     in property <bool> current;
     // Text starts where the search field's text does (ui-polish §5).
     in property <length> inset;
+    // Search results offer a replace button while the row is hovered.
+    in property <bool> can-replace;
     callback clicked;
+    callback replace;
     private property <length> indent: root.inset + root.item.depth * 12px;
+    private property <bool> replace-shown: root.can-replace && (root.item.kind == 3 || root.item.kind == 4) && (touch.has-hover || replace-button.has-hover);
     height: 28px;
     border-radius: 8px;
-    background: touch.pressed ? Theme.accent.with-alpha(0.22) : root.current ? Theme.accent.with-alpha(0.14) : touch.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
+    background: touch.pressed ? Theme.accent.with-alpha(0.22) : root.current ? Theme.accent.with-alpha(0.14) : touch.has-hover || replace-button.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
     animate background { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
     if root.item.kind == 1 || root.item.kind == 2: Path {
         // Shifted 2px left so the collapsed chevron's ink starts where the
@@ -173,7 +198,7 @@ component SidebarItem inherits Rectangle {
     }
     name := Text {
         x: root.item.kind == 3 ? root.inset : root.indent + 16px;
-        width: parent.width - self.x - root.inset - (detail.text == "" ? 0px : detail.width + 8px);
+        width: parent.width - self.x - root.inset - (root.replace-shown ? replace-button.width + 8px : detail.text == "" ? 0px : detail.width + 8px);
         height: parent.height;
         text: root.item.text;
         color: root.item.kind == 4 ? Theme.muted : root.current ? Theme.accent : Theme.text;
@@ -184,8 +209,24 @@ component SidebarItem inherits Rectangle {
         height: parent.height;
         text: root.item.detail; color: Theme.muted; font-size: 11px;
         horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+        opacity: root.replace-shown ? 0 : 1;
+        animate opacity { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
     }
     touch := TouchArea { clicked => { root.clicked(); } }
+    replace-button := Rectangle {
+        // The file row replaces every result in that file, a line row just its own.
+        x: parent.width - self.width - root.inset; height: parent.height;
+        width: replace-link.width;
+        out property <bool> has-hover: replace-link.has-hover;
+        opacity: root.replace-shown ? 1 : 0;
+        animate opacity { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+        replace-link := LinkButton {
+            height: parent.height;
+            text: root.item.kind == 3 ? "Replace all" : "Replace";
+            enabled: root.can-replace;
+            clicked => { root.replace(); }
+        }
+    }
 }
 
 export component AppWindow inherits Window {
@@ -252,6 +293,15 @@ export component AppWindow inherits Window {
     callback tree-clicked(int);
     callback hit-clicked(int);
     callback search-folder(string);
+    // Folder replace: one result, one file's results, or every result; the
+    // last replace can be undone while nothing has touched those files since.
+    in-out property <string> folder-replacement <=> replace-field.text;
+    in-out property <bool> can-undo-replace;
+    in-out property <string> replace-status;
+    callback replace-hit(int);
+    callback replace-file(int);
+    callback replace-all-in-folder();
+    callback undo-folder-replace();
     private property <bool> show-sidebar: root.folder-name != "" && root.sidebar-visible;
     private property <bool> folder-focus-pending;
     public function open-folder-search() {
@@ -485,17 +535,38 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center; overflow: elide;
                             }
                         }
-                        folder-search := Field {
-                            placeholder-text: "Search in folder";
-                            edited => { folder-timer.running = true; folder-timer.restart(); }
-                            accepted => { folder-timer.running = false; root.search-folder(self.text); }
-                        }
-                        if root.folder-query != "" && root.hits-status != "": Rectangle {
-                            height: 16px;
-                            Text {
-                                x: folder-search.px; text: root.hits-status; color: Theme.muted; font-size: 11px;
-                                vertical-alignment: center; height: parent.height;
+                        VerticalLayout {
+                            spacing: 0px;
+                            folder-search := Field {
+                                placeholder-text: "Search in folder";
+                                edited => { folder-timer.running = true; folder-timer.restart(); }
+                                accepted => { folder-timer.running = false; root.search-folder(self.text); }
                             }
+                            // ui-polish §2: the replace field slides in once there is
+                            // something to replace, 8px under the search field.
+                            Rectangle {
+                                height: root.folder-query != "" ? 48px : 0px;
+                                animate height { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+                                clip: true;
+                                replace-field := Field {
+                                    y: 8px; width: parent.width; height: 40px;
+                                    placeholder-text: "Replace";
+                                    accepted => { root.replace-all-in-folder(); }
+                                }
+                            }
+                        }
+                        if root.folder-query != "" && root.hits-status != "": HorizontalLayout {
+                            height: 16px;
+                            // The right edge lines up with the result rows' numbers, which stop
+                            // short of the list's reserved scroll bar; less the final "l"'s
+                            // side bearing at 11px bold, so the ink ends on the same column.
+                            padding-left: folder-search.px; padding-right: folder-search.px + side-list.width - side-list.visible-width - 0.35px; spacing: 12px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.hits-status; color: Theme.muted; font-size: 11px;
+                                vertical-alignment: center; overflow: elide;
+                            }
+                            if root.hits.length > 0: LinkButton { text: "Replace all"; clicked => { root.replace-all-in-folder(); } }
                         }
                         side-list := ScrollView {
                             thumb-color: Theme.muted.with-alpha(0.45);
@@ -516,8 +587,9 @@ export component AppWindow inherits Window {
                                 if root.folder-query != "": VerticalLayout {
                                     spacing: 0px;
                                     for row in root.hits: SidebarItem {
-                                        item: row; inset: folder-search.px;
+                                        item: row; inset: folder-search.px; can-replace: true;
                                         clicked => { root.hit-clicked(row.index); }
+                                        replace => { if row.kind == 3 { root.replace-file(row.index); } else { root.replace-hit(row.index); } }
                                     }
                                 }
                             }
@@ -737,7 +809,16 @@ export component AppWindow inherits Window {
                     padding-left: 8px + file-tab.px - 1px;
                     padding-right: 8px + file-tab.px - 0.6px;
                     spacing: 18px;
-                    ready-label := StatusLabel { text: root.status; horizontal-stretch: 1; }
+                    HorizontalLayout {
+                        horizontal-stretch: 1; spacing: 12px;
+                        ready-label := StatusLabel { text: root.status; horizontal-stretch: 0; }
+                        // Offered while the bar still reports the folder replace it undoes.
+                        if root.can-undo-replace && root.status == root.replace-status: LinkButton {
+                            text: "Undo"; text-y: -1.5px;
+                            clicked => { root.undo-folder-replace(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
                     StatusLabel { text: root.position-label; horizontal-stretch: 0; }
                     StatusLabel { text: root.format-label; horizontal-stretch: 0; }
                     StatusLabel { text: root.wrap-lines ? "Wrap" : "No wrap"; text-color: Theme.accent; align: right; horizontal-stretch: 0; }

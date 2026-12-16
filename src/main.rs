@@ -22,7 +22,7 @@ mod windows_acl;
 mod xattrs;
 
 use document::Document;
-use slint::{ComponentHandle, Model};
+use slint::{ComponentHandle, Model, SharedString};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 slint::include_modules!();
 
@@ -176,6 +176,99 @@ pub fn show_folder(ui: &AppWindow, tree: &folder::Tree) {
 thread_local! {
     // The current folder search results; rows in the sidebar index into them.
     static HITS: RefCell<Vec<folder::Hit>> = RefCell::default();
+    // The query those results are for, which a replace must match again.
+    static HIT_QUERY: RefCell<String> = RefCell::default();
+    // The last folder replace: files on disk as they were, and the editor
+    // text before and after when the open document was part of it.
+    static LAST_REPLACE: RefCell<Option<(folder::Undo, Option<(SharedString, SharedString)>)>> =
+        RefCell::default();
+}
+
+/// The document in the editor, when it has been saved somewhere.
+fn open_document(ui: &AppWindow) -> Option<(PathBuf, SharedString)> {
+    let path = ui.get_document_path();
+    (!path.is_empty()).then(|| (PathBuf::from(path.as_str()), ui.get_document_text()))
+}
+
+/// Replaces the listed results that `pick` selects, all of them or the one at
+/// `only`. The open document is changed in the editor (unsaved, so Ctrl+Z
+/// takes it back); other files are written to disk and can be restored with
+/// Undo until the next replace.
+fn replace_in_folder(ui: &AppWindow, pick: &dyn Fn(&folder::Hit) -> bool, single: bool) {
+    let hits: Vec<folder::Hit> = HITS.with(|hits| hits.borrow().iter().filter(|h| pick(h)).cloned().collect());
+    let query = HIT_QUERY.with(|query| query.borrow().clone());
+    if hits.is_empty() || query.is_empty() {
+        return;
+    }
+    let replacement = ui.get_folder_replacement().to_string();
+    let open = open_document(ui);
+    let (mut undo, mut editor, mut replaced, mut files, mut skipped) = (Vec::new(), None, 0, 0, 0);
+    let mut index = 0;
+    while index < hits.len() {
+        let path = hits[index].path.clone();
+        let only = single.then(|| (hits[index].line, hits[index].start));
+        while index < hits.len() && hits[index].path == path {
+            index += 1;
+        }
+        match &open {
+            Some((open, before)) if folder::is_same(&path, open) => {
+                let (after, count) = folder::replace_text(before, &query, &replacement, only);
+                if count > 0 {
+                    let after = SharedString::from(after);
+                    ui.set_document_text(after.clone());
+                    editor = Some((before.clone(), after));
+                    replaced += count;
+                    files += 1;
+                }
+            }
+            _ => match folder::replace_in_file(&path, &query, &replacement, only) {
+                Ok(Some((document, before, count))) => {
+                    undo.push((document, before));
+                    replaced += count;
+                    files += 1;
+                }
+                // No longer matching (changed since the search) or unreadable.
+                Ok(None) | Err(_) => skipped += 1,
+            },
+        }
+    }
+    let mut status = match (replaced, files) {
+        (0, _) => "Nothing replaced".to_owned(),
+        (1, _) => "Replaced 1 match".to_owned(),
+        (_, 1) => format!("Replaced {replaced} matches"),
+        _ => format!("Replaced {replaced} matches in {files} files"),
+    };
+    if skipped > 0 {
+        status += &format!(", {skipped} {} changed or unreadable", if skipped == 1 { "file" } else { "files" });
+    }
+    ui.set_status(status.clone().into());
+    if replaced > 0 {
+        ui.set_replace_status(status.into());
+        LAST_REPLACE.with(|last| *last.borrow_mut() = Some((undo, editor)));
+        ui.set_can_undo_replace(true);
+    }
+    ui.invoke_search_folder(query.into());
+}
+
+fn undo_folder_replace(ui: &AppWindow) {
+    let Some((undo, editor)) = LAST_REPLACE.with(|last| last.borrow_mut().take()) else { return };
+    ui.set_can_undo_replace(false);
+    let (mut restored, mut skipped) = folder::undo(undo);
+    if let Some((before, after)) = editor {
+        if ui.get_document_text() == after {
+            ui.set_document_text(before);
+            restored += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    let mut status = format!("Restored {restored} {}", if restored == 1 { "file" } else { "files" });
+    if skipped > 0 {
+        status += &format!(", {skipped} changed since and left alone");
+    }
+    ui.set_status(status.into());
+    let query = HIT_QUERY.with(|query| query.borrow().clone());
+    ui.invoke_search_folder(query.into());
 }
 
 fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
@@ -205,6 +298,7 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
         let Some(root) = handler.folder.borrow().root.clone() else { return };
         if query.is_empty() {
             HITS.with(|hits| hits.borrow_mut().clear());
+            HIT_QUERY.with(|hit_query| hit_query.borrow_mut().clear());
             ui.set_hits(Default::default());
             ui.set_hits_status("".into());
             return;
@@ -212,9 +306,11 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
         ui.set_hits_status("Searching…".into());
         let generation = generation.clone();
         let weak = ui.as_weak();
+        let open = open_document(&ui);
         std::thread::spawn(move || {
             let cancelled = || generation.load(Ordering::Relaxed) != current;
-            let (result, more) = folder::search(&root, &query, &cancelled);
+            let open = open.as_ref().map(|(path, text)| (path.as_path(), text.as_str()));
+            let (result, more) = folder::search(&root, &query, open, &cancelled);
             if cancelled() {
                 return;
             }
@@ -267,8 +363,32 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
                 );
                 ui.set_hits(slint::ModelRc::new(slint::VecModel::from(rows)));
                 HITS.with(|hits| *hits.borrow_mut() = result);
+                HIT_QUERY.with(|hit_query| *hit_query.borrow_mut() = query.to_string());
             });
         });
+    });
+    let weak = ui.as_weak();
+    ui.on_replace_hit(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(target) = HITS.with(|hits| hits.borrow().get(index as usize).cloned()) else { return };
+        replace_in_folder(&ui, &|hit| hit == &target, true);
+    });
+    let weak = ui.as_weak();
+    ui.on_replace_file(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(target) = HITS.with(|hits| hits.borrow().get(index as usize).cloned()) else { return };
+        replace_in_folder(&ui, &|hit| hit.path == target.path, false);
+    });
+    let weak = ui.as_weak();
+    ui.on_replace_all_in_folder(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        replace_in_folder(&ui, &|_| true, false);
+    });
+    let weak = ui.as_weak();
+    ui.on_undo_folder_replace(move || {
+        if let Some(ui) = weak.upgrade() {
+            undo_folder_replace(&ui);
+        }
     });
     let handler = controller.clone();
     ui.on_hit_clicked(move |index| {
