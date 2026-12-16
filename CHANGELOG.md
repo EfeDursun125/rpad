@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+- Open a folder in a sidebar with a file tree, search across its files and replace in one file or all, with undo.
+- Skip devices, pipes and links that leave the folder when searching it, and keep case-insensitive matching linear on long lines.
+- Add a VS Code style minimap, a code font picker and rebindable shortcuts.
+- Highlight Slint files.
+- Add Material 3 motion to panels, menus, dialogs, the folder tree and theme changes, with a ripple on presses.
+- Add thin outlines to menus, dialogs, the sidebar and the find bar.
+- Fade letters in and out and glide the caret in the find, replace and folder search fields.
+- Tighten spacing, menu corners and alignment across the interface.
+
 ## 0.1.8
 
 - Save hard-linked files in place instead of refusing, so every link keeps the new contents.
