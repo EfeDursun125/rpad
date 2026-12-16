@@ -328,7 +328,10 @@ impl Controller {
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(_) => {
                 handler.set_busy(false);
-                handler.error("Could not open folder", "The folder chooser could not finish.");
+                handler.error(
+                    "Could not open folder",
+                    "The folder chooser could not finish.",
+                );
                 true
             }
         });

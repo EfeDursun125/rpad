@@ -347,7 +347,14 @@ mod tests {
                     .clone()
             };
             // A dashed name is one token, not two names around a minus sign.
-            for (line, token) in [(0, "font-size"), (0, "13px"), (0, "#ff8800"), (1, "in-out-value"), (1, "<=>"), (1, "@children")] {
+            for (line, token) in [
+                (0, "font-size"),
+                (0, "13px"),
+                (0, "#ff8800"),
+                (1, "in-out-value"),
+                (1, "<=>"),
+                (1, "@children"),
+            ] {
                 assert_eq!(span_of(line, token).range.len(), token.len(), "{token}");
             }
             // The interpolated expression is code, not string text.

@@ -28,7 +28,9 @@ pub fn install(ui: &AppWindow, map: Keymap) {
 }
 
 pub fn bind_ui(ui: &AppWindow) {
-    ui.on_key_combo(|text, control, alt, shift, meta| combo(&text, control, alt, shift, meta).into());
+    ui.on_key_combo(|text, control, alt, shift, meta| {
+        combo(&text, control, alt, shift, meta).into()
+    });
     ui.on_command_for(|keys| CURRENT.with(|map| map.borrow().command(&keys).into()));
     ui.on_keys_for(|command, _| CURRENT.with(|map| display(map.borrow().keys(&command)).into()));
     let weak = ui.as_weak();
@@ -38,7 +40,10 @@ pub fn bind_ui(ui: &AppWindow) {
         let lost = map.bind(&command, &keys);
         install(&ui, map);
         if let Some(lost) = lost {
-            let label = COMMANDS.iter().find(|(id, _, _)| *id == lost).map_or("", |c| c.1);
+            let label = COMMANDS
+                .iter()
+                .find(|(id, _, _)| *id == lost)
+                .map_or("", |c| c.1);
             ui.set_status(format!("{} moved from {label}", display(&keys)).into());
         }
     });
@@ -79,7 +84,10 @@ pub struct Keymap {
 impl Default for Keymap {
     fn default() -> Self {
         Self {
-            keys: COMMANDS.iter().map(|(_, _, keys)| (*keys).to_owned()).collect(),
+            keys: COMMANDS
+                .iter()
+                .map(|(_, _, keys)| (*keys).to_owned())
+                .collect(),
         }
     }
 }
@@ -173,7 +181,7 @@ pub fn combo(text: &str, control: bool, alt: bool, shift: bool, meta: bool) -> S
         (Key::DownArrow, "Down"),
     ]
     .into_iter()
-    .find(|(key, _)| char::from(key.clone()) == ch)
+    .find(|(key, _)| char::from(*key) == ch)
     .map(|(_, name)| name);
     let key = if let Some(n) = function {
         format!("F{n}")
@@ -193,7 +201,12 @@ pub fn combo(text: &str, control: bool, alt: bool, shift: bool, meta: bool) -> S
         return String::new();
     }
     let mut out = String::new();
-    for (held, name) in [(control, "Ctrl+"), (alt, "Alt+"), (meta, "Super+"), (shift, "Shift+")] {
+    for (held, name) in [
+        (control, "Ctrl+"),
+        (alt, "Alt+"),
+        (meta, "Super+"),
+        (shift, "Shift+"),
+    ] {
         if held {
             out.push_str(name);
         }
@@ -240,6 +253,9 @@ mod tests {
         map.bind("new", "Ctrl+Y");
         assert_eq!(map.command("Ctrl+Y"), "new");
         let changed: Vec<_> = map.changed().collect();
-        assert_eq!(changed, [("new", "Ctrl+Y"), ("save", ""), ("find", "Ctrl+S")]);
+        assert_eq!(
+            changed,
+            [("new", "Ctrl+Y"), ("save", ""), ("find", "Ctrl+S")]
+        );
     }
 }

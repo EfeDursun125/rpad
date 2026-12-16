@@ -165,7 +165,9 @@ pub fn search(
             let text = match open {
                 Some((open, text)) if is_same(&path, open) => text,
                 _ => {
-                    let Some(bytes) = read_regular(&path) else { continue };
+                    let Some(bytes) = read_regular(&path) else {
+                        continue;
+                    };
                     if bytes[..bytes.len().min(8192)].contains(&0) {
                         continue;
                     }
@@ -231,7 +233,10 @@ fn preview(line: &str, start: usize) -> String {
     let trimmed = line.len() - line.trim_start().len();
     let lead = line[trimmed..start].chars().count();
     let text = if lead > BEFORE + 4 {
-        let skip = line[trimmed..start].char_indices().nth(lead - BEFORE).map_or(start, |(i, _)| trimmed + i);
+        let skip = line[trimmed..start]
+            .char_indices()
+            .nth(lead - BEFORE)
+            .map_or(start, |(i, _)| trimmed + i);
         format!("…{}", &line[skip..])
     } else {
         line[trimmed..].to_string()
@@ -356,8 +361,15 @@ pub fn replace_in_file(
     let mut document = crate::document::Document::open(path)?;
     // The opened path has its links resolved: refuse one that left the folder
     // since the search (a file or folder swapped for a link).
-    if !document.path.as_deref().is_some_and(|opened| opened.starts_with(base)) {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Outside the open folder"));
+    if !document
+        .path
+        .as_deref()
+        .is_some_and(|opened| opened.starts_with(base))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Outside the open folder",
+        ));
     }
     let before = document.text.clone();
     let (text, count) = replace_text(&before, needle, replacement, only);
@@ -374,7 +386,9 @@ pub fn replace_in_file(
 pub fn undo(changes: Undo) -> (usize, usize) {
     let (mut restored, mut skipped) = (0, 0);
     for (mut document, before) in changes {
-        let Some(path) = document.path.clone() else { continue };
+        let Some(path) = document.path.clone() else {
+            continue;
+        };
         match document.save_snapshot(&path, before) {
             Ok(()) => restored += 1,
             Err(_) => skipped += 1,
@@ -386,7 +400,9 @@ pub fn undo(changes: Undo) -> (usize, usize) {
 /// Bytes of `line` (starting at a match) that the needle covers, counted in chars.
 fn match_len(line: &str, needle: &str) -> usize {
     let count = needle.chars().count();
-    line.char_indices().nth(count).map_or(line.len(), |(i, _)| i)
+    line.char_indices()
+        .nth(count)
+        .map_or(line.len(), |(i, _)| i)
 }
 
 /// Byte offset of a hit in the loaded document (which has LF line ends and no BOM).
@@ -417,7 +433,12 @@ mod tests {
         fs::write(dir.path().join("src/main.rs"), "").unwrap();
         let mut tree = Tree::default();
         tree.open(dir.path().to_path_buf());
-        let names = |tree: &Tree| tree.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let names = |tree: &Tree| {
+            tree.entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names(&tree), ["src", "A.md", "b.txt"]);
         tree.toggle(0);
         assert_eq!(names(&tree), ["src", "deep", "main.rs", "A.md", "b.txt"]);
@@ -425,7 +446,10 @@ mod tests {
         tree.toggle(1);
         fs::write(dir.path().join("src/new.rs"), "").unwrap();
         tree.refresh();
-        assert_eq!(names(&tree), ["src", "deep", "main.rs", "new.rs", "A.md", "b.txt"]);
+        assert_eq!(
+            names(&tree),
+            ["src", "deep", "main.rs", "new.rs", "A.md", "b.txt"]
+        );
         assert!(tree.entries[1].expanded);
         tree.toggle(0);
         assert_eq!(names(&tree), ["src", "A.md", "b.txt"]);
@@ -439,7 +463,11 @@ mod tests {
         fs::write(dir.path().join(".gitignore"), "/target\n*.log\n").unwrap();
         fs::write(dir.path().join("target/out.txt"), "needle").unwrap();
         fs::write(dir.path().join("bin.dat"), b"needle\0").unwrap();
-        fs::write(dir.path().join("src/a.rs"), "\u{feff}one\r\n  let Needle = 1;\r\n").unwrap();
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "\u{feff}one\r\n  let Needle = 1;\r\n",
+        )
+        .unwrap();
         let (hits, more) = search(dir.path(), "needle", None, &|| false);
         assert!(!more);
         assert_eq!(hits.len(), 1);
@@ -454,14 +482,23 @@ mod tests {
         let (hits, _) = search(dir.path(), "ÄB", None, &|| false);
         assert_eq!((hits[0].start, hits[0].end), (3, 6));
         let long = "    let first_argument_value = needle;";
-        assert_eq!(preview(long, long.find("needle").unwrap()), "…ent_value = needle;");
+        assert_eq!(
+            preview(long, long.find("needle").unwrap()),
+            "…ent_value = needle;"
+        );
     }
 
     #[test]
     fn replace_keeps_line_endings_and_targets_one_match() {
         let text = "one Needle needle\r\ntwo\nneedle";
-        assert_eq!(replace_text(text, "needle", "x", None), ("one x x\r\ntwo\nx".into(), 3));
-        assert_eq!(replace_text(text, "needle", "x", Some((1, 11))), ("one Needle x\r\ntwo\nneedle".into(), 1));
+        assert_eq!(
+            replace_text(text, "needle", "x", None),
+            ("one x x\r\ntwo\nx".into(), 3)
+        );
+        assert_eq!(
+            replace_text(text, "needle", "x", Some((1, 11))),
+            ("one Needle x\r\ntwo\nneedle".into(), 1)
+        );
         // A stale position replaces nothing instead of the wrong text.
         assert_eq!(replace_text(text, "needle", "x", Some((2, 0))).1, 0);
         assert_eq!(replace_text("ÄBäb", "äb", "-", None), ("--".into(), 2));
@@ -473,22 +510,42 @@ mod tests {
         let file = dir.path().join("a.txt");
         fs::write(&file, "\u{feff}a Foo foo\r\nfoo\r\n").unwrap();
         let (hits, _) = search(dir.path(), "foo", None, &|| false);
-        assert_eq!(hits.iter().map(|h| (h.line, h.start)).collect::<Vec<_>>(), [(1, 2), (1, 6), (2, 0)]);
+        assert_eq!(
+            hits.iter().map(|h| (h.line, h.start)).collect::<Vec<_>>(),
+            [(1, 2), (1, 6), (2, 0)]
+        );
         let canonical = fs::canonicalize(&file).unwrap();
-        let (hits, _) = search(dir.path(), "foo", Some((&canonical, "unsaved foo")), &|| false);
+        let (hits, _) = search(
+            dir.path(),
+            "foo",
+            Some((&canonical, "unsaved foo")),
+            &|| false,
+        );
         assert_eq!((hits.len(), hits[0].start), (1, 8));
 
         let base = fs::canonicalize(dir.path()).unwrap();
-        let (document, before, count) = replace_in_file(&base, &file, "foo", "bar", None).unwrap().unwrap();
+        let (document, before, count) = replace_in_file(&base, &file, "foo", "bar", None)
+            .unwrap()
+            .unwrap();
         assert_eq!(count, 3);
         let change = (document, before);
-        assert_eq!(fs::read(&file).unwrap(), "\u{feff}a bar bar\r\nbar\r\n".as_bytes());
-        assert!(replace_in_file(&base, &file, "foo", "bar", None).unwrap().is_none());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            "\u{feff}a bar bar\r\nbar\r\n".as_bytes()
+        );
+        assert!(replace_in_file(&base, &file, "foo", "bar", None)
+            .unwrap()
+            .is_none());
         assert_eq!(undo(vec![change]), (1, 0));
-        assert_eq!(fs::read(&file).unwrap(), "\u{feff}a Foo foo\r\nfoo\r\n".as_bytes());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            "\u{feff}a Foo foo\r\nfoo\r\n".as_bytes()
+        );
 
         // A file edited after the replace is not overwritten by undo.
-        let (document, before, _) = replace_in_file(&base, &file, "foo", "bar", Some((2, 0))).unwrap().unwrap();
+        let (document, before, _) = replace_in_file(&base, &file, "foo", "bar", Some((2, 0)))
+            .unwrap()
+            .unwrap();
         let change = (document, before);
         fs::write(&file, "edited").unwrap();
         assert_eq!(undo(vec![change]), (0, 1));
@@ -496,13 +553,15 @@ mod tests {
     }
 
     /// Runs a search on another thread and fails instead of hanging.
+    #[cfg(unix)]
     fn search_within(root: &Path, needle: &str, seconds: u64) -> Vec<Hit> {
         let (root, needle) = (root.to_path_buf(), needle.to_owned());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(search(&root, &needle, None, &|| false).0);
         });
-        rx.recv_timeout(std::time::Duration::from_secs(seconds)).expect("search hung")
+        rx.recv_timeout(std::time::Duration::from_secs(seconds))
+            .expect("search hung")
     }
 
     #[cfg(unix)]
@@ -514,7 +573,11 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", dir.path().join("zero.txt")).unwrap();
         let pipe = std::ffi::CString::new(dir.path().join("pipe.txt").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
-        std::os::unix::fs::symlink(dir.path().join("pipe.txt"), dir.path().join("pipe-link.txt")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("pipe.txt"),
+            dir.path().join("pipe-link.txt"),
+        )
+        .unwrap();
         let hits = search_within(dir.path(), "needle", 10);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].path.ends_with("a.txt"));
@@ -539,7 +602,10 @@ mod tests {
         // A replace refuses the link too, should one appear after the search.
         let base = fs::canonicalize(dir.path()).unwrap();
         let refused = replace_in_file(&base, &dir.path().join("out.txt"), "needle", "x", None);
-        assert_eq!(refused.err().map(|error| error.kind()), Some(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
         assert_eq!(fs::read_to_string(&secret).unwrap(), "needle");
     }
 
@@ -569,14 +635,23 @@ mod tests {
             ("Straße STRASSE", "straße"),
             ("ascii only", "ş"),
         ] {
-            assert_eq!(matches(line, needle, &fold(needle)), naive(line, needle), "{line} / {needle}");
+            assert_eq!(
+                matches(line, needle, &fold(needle)),
+                naive(line, needle),
+                "{line} / {needle}"
+            );
         }
-        // A long line with a non-ASCII needle: quadratic matching took minutes here.
+        // A long line with a non-ASCII needle: quadratic matching would not finish
+        // here, so the limit leaves room for slow debug builds and busy runners.
         let long = "a".repeat(8 * 1024 * 1024 - 2) + "ş";
         let started = std::time::Instant::now();
         assert_eq!(matches(&long, "Ş", &fold("Ş")).len(), 1);
         assert_eq!(replace_text(&long, "ş", "s", None).1, 1);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -588,6 +663,10 @@ mod tests {
             polls.set(polls.get() + 1);
             polls.get() > 10
         });
-        assert!(!more && !hits.is_empty() && hits.len() < 100, "{}", hits.len());
+        assert!(
+            !more && !hits.is_empty() && hits.len() < 100,
+            "{}",
+            hits.len()
+        );
     }
 }

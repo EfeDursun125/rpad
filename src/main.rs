@@ -141,8 +141,10 @@ pub fn show_folder(ui: &AppWindow, tree: &folder::Tree) {
         .root
         .as_ref()
         .map(|root| {
-            root.file_name()
-                .map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned())
+            root.file_name().map_or_else(
+                || root.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
         })
         .unwrap_or_default();
     let new_folder = ui.get_folder_name() != name.as_str();
@@ -194,7 +196,13 @@ fn sync_rows(ui: &AppWindow, model: &slint::VecModel<SideRow>, rows: Vec<SideRow
             return;
         }
         if !old.leaving {
-            model.set_row_data(*i, SideRow { leaving: true, ..old });
+            model.set_row_data(
+                *i,
+                SideRow {
+                    leaving: true,
+                    ..old
+                },
+            );
         }
         *i += 1;
     };
@@ -225,17 +233,21 @@ fn sync_rows(ui: &AppWindow, model: &slint::VecModel<SideRow>, rows: Vec<SideRow
         // from view by now; the exit motion takes 200 ms.
         let weak = ui.as_weak();
         LEAVE_TIMER.with(|timer| {
-            timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(260), move || {
-                let Some(ui) = weak.upgrade() else { return };
-                let model = ui.get_tree();
-                if let Some(model) = model.as_any().downcast_ref::<slint::VecModel<SideRow>>() {
-                    for i in (0..model.row_count()).rev() {
-                        if model.row_data(i).is_some_and(|row| row.leaving) {
-                            model.remove(i);
+            timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(260),
+                move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    let model = ui.get_tree();
+                    if let Some(model) = model.as_any().downcast_ref::<slint::VecModel<SideRow>>() {
+                        for i in (0..model.row_count()).rev() {
+                            if model.row_data(i).is_some_and(|row| row.leaving) {
+                                model.remove(i);
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
         });
     }
 }
@@ -243,7 +255,9 @@ fn sync_rows(ui: &AppWindow, model: &slint::VecModel<SideRow>, rows: Vec<SideRow
 /// Covers the window with a picture of itself in the current colours, which
 /// the UI fades out once the new colours are in, and lets the picture go after.
 fn cross_fade_theme(ui: &AppWindow) {
-    let Ok(shot) = ui.window().take_snapshot() else { return };
+    let Ok(shot) = ui.window().take_snapshot() else {
+        return;
+    };
     ui.set_theme_veil(slint::Image::from_rgba8(shot));
     let weak = ui.as_weak();
     slint::Timer::single_shot(std::time::Duration::from_millis(400), move || {
@@ -252,6 +266,9 @@ fn cross_fade_theme(ui: &AppWindow) {
         }
     });
 }
+
+/// The editor text before and after a folder replace changed the open document.
+type EditorChange = Option<(SharedString, SharedString)>;
 
 thread_local! {
     // Removes sidebar rows once they have shrunk away.
@@ -264,8 +281,7 @@ thread_local! {
     static HIT_ROOT: RefCell<PathBuf> = RefCell::default();
     // The last folder replace: files on disk as they were, and the editor
     // text before and after when the open document was part of it.
-    static LAST_REPLACE: RefCell<Option<(folder::Undo, Option<(SharedString, SharedString)>)>> =
-        RefCell::default();
+    static LAST_REPLACE: RefCell<Option<(folder::Undo, EditorChange)>> = RefCell::default();
 }
 
 /// The document in the editor, when it has been saved somewhere.
@@ -279,7 +295,8 @@ fn open_document(ui: &AppWindow) -> Option<(PathBuf, SharedString)> {
 /// takes it back); other files are written to disk and can be restored with
 /// Undo until the next replace.
 fn replace_in_folder(ui: &AppWindow, pick: &dyn Fn(&folder::Hit) -> bool, single: bool) {
-    let hits: Vec<folder::Hit> = HITS.with(|hits| hits.borrow().iter().filter(|h| pick(h)).cloned().collect());
+    let hits: Vec<folder::Hit> =
+        HITS.with(|hits| hits.borrow().iter().filter(|h| pick(h)).cloned().collect());
     let query = HIT_QUERY.with(|query| query.borrow().clone());
     let root = HIT_ROOT.with(|root| root.borrow().clone());
     if hits.is_empty() || query.is_empty() {
@@ -324,7 +341,10 @@ fn replace_in_folder(ui: &AppWindow, pick: &dyn Fn(&folder::Hit) -> bool, single
         _ => format!("Replaced {replaced} matches in {files} files"),
     };
     if skipped > 0 {
-        status += &format!(", {skipped} {} changed or unreadable", if skipped == 1 { "file" } else { "files" });
+        status += &format!(
+            ", {skipped} {} changed or unreadable",
+            if skipped == 1 { "file" } else { "files" }
+        );
     }
     ui.set_status(status.clone().into());
     if replaced > 0 {
@@ -336,7 +356,9 @@ fn replace_in_folder(ui: &AppWindow, pick: &dyn Fn(&folder::Hit) -> bool, single
 }
 
 fn undo_folder_replace(ui: &AppWindow) {
-    let Some((undo, editor)) = LAST_REPLACE.with(|last| last.borrow_mut().take()) else { return };
+    let Some((undo, editor)) = LAST_REPLACE.with(|last| last.borrow_mut().take()) else {
+        return;
+    };
     ui.set_can_undo_replace(false);
     let (mut restored, mut skipped) = folder::undo(undo);
     if let Some((before, after)) = editor {
@@ -347,7 +369,10 @@ fn undo_folder_replace(ui: &AppWindow) {
             skipped += 1;
         }
     }
-    let mut status = format!("Restored {restored} {}", if restored == 1 { "file" } else { "files" });
+    let mut status = format!(
+        "Restored {restored} {}",
+        if restored == 1 { "file" } else { "files" }
+    );
     if skipped > 0 {
         status += &format!(", {skipped} changed since and left alone");
     }
@@ -380,7 +405,9 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
         use std::sync::atomic::Ordering;
         let Some(ui) = weak.upgrade() else { return };
         let current = generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let Some(root) = handler.folder.borrow().root.clone() else { return };
+        let Some(root) = handler.folder.borrow().root.clone() else {
+            return;
+        };
         if query.is_empty() {
             HITS.with(|hits| hits.borrow_mut().clear());
             HIT_QUERY.with(|hit_query| hit_query.borrow_mut().clear());
@@ -394,7 +421,9 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
         let open = open_document(&ui);
         std::thread::spawn(move || {
             let cancelled = || generation.load(Ordering::Relaxed) != current;
-            let open = open.as_ref().map(|(path, text)| (path.as_path(), text.as_str()));
+            let open = open
+                .as_ref()
+                .map(|(path, text)| (path.as_path(), text.as_str()));
             let (result, more) = folder::search(&root, &query, open, &cancelled);
             if cancelled() {
                 return;
@@ -458,13 +487,17 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
     let weak = ui.as_weak();
     ui.on_replace_hit(move |index| {
         let Some(ui) = weak.upgrade() else { return };
-        let Some(target) = HITS.with(|hits| hits.borrow().get(index as usize).cloned()) else { return };
+        let Some(target) = HITS.with(|hits| hits.borrow().get(index as usize).cloned()) else {
+            return;
+        };
         replace_in_folder(&ui, &|hit| hit == &target, true);
     });
     let weak = ui.as_weak();
     ui.on_replace_file(move |index| {
         let Some(ui) = weak.upgrade() else { return };
-        let Some(target) = HITS.with(|hits| hits.borrow().get(index as usize).cloned()) else { return };
+        let Some(target) = HITS.with(|hits| hits.borrow().get(index as usize).cloned()) else {
+            return;
+        };
         replace_in_folder(&ui, &|hit| hit.path == target.path, false);
     });
     let weak = ui.as_weak();
@@ -1701,11 +1734,22 @@ mod editor_tests {
     fn closing_folder_rows_leave_before_they_are_removed() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = AppWindow::new().unwrap();
-        let row = |path: &str| SideRow { path: path.into(), ..Default::default() };
-        let paths = |model: &slint::VecModel<SideRow>| -> Vec<(String, bool)> {
-            model.iter().map(|r| (r.path.to_string(), r.leaving)).collect()
+        let row = |path: &str| SideRow {
+            path: path.into(),
+            ..Default::default()
         };
-        let model = Rc::new(slint::VecModel::from(vec![row("a"), row("a/1"), row("a/2"), row("b")]));
+        let paths = |model: &slint::VecModel<SideRow>| -> Vec<(String, bool)> {
+            model
+                .iter()
+                .map(|r| (r.path.to_string(), r.leaving))
+                .collect()
+        };
+        let model = Rc::new(slint::VecModel::from(vec![
+            row("a"),
+            row("a/1"),
+            row("a/2"),
+            row("b"),
+        ]));
         ui.set_tree(model.clone().into());
 
         // Closing "a" keeps its row and marks its children, which go once the timer fires.
@@ -1713,14 +1757,30 @@ mod editor_tests {
         let leaving = |p: &str, l: bool| (p.to_owned(), l);
         assert_eq!(
             paths(&model),
-            [leaving("a", false), leaving("a/1", true), leaving("a/2", true), leaving("b", false)]
+            [
+                leaving("a", false),
+                leaving("a/1", true),
+                leaving("a/2", true),
+                leaving("b", false)
+            ]
         );
         // Opening it again before then brings the same rows back.
-        sync_rows(&ui, &model, vec![row("a"), row("a/1"), row("a/2"), row("b")]);
+        sync_rows(
+            &ui,
+            &model,
+            vec![row("a"), row("a/1"), row("a/2"), row("b")],
+        );
         assert!(model.iter().all(|r| !r.leaving));
         sync_rows(&ui, &model, vec![row("a"), row("b"), row("b/1")]);
         advance(300);
-        assert_eq!(paths(&model), [leaving("a", false), leaving("b", false), leaving("b/1", false)]);
+        assert_eq!(
+            paths(&model),
+            [
+                leaving("a", false),
+                leaving("b", false),
+                leaving("b/1", false)
+            ]
+        );
 
         // Without smooth animations rows go at once.
         ui.set_smooth_caret(false);
