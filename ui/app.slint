@@ -4,6 +4,9 @@ import { AnimatedLineNumber } from "line-number.slint";
 
 export struct LineRow { content: string, shown: bool, animate-on-create: bool }
 export struct VisibleLine { number: int, y-position: float }
+export struct ShortcutRow { id: string, label: string, keys: string }
+// kind: 0 file, 1 folder, 2 open folder, 3 result file, 4 result line.
+export struct SideRow { kind: int, depth: int, text: string, detail: string, path: string, index: int }
 
 export global Theme {
     in-out property <color> surface: #191211;
@@ -116,6 +119,7 @@ component Field inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder-text;
     callback accepted;
+    callback edited(string);
     min-width: 100px;
     min-height: 40px;
     background: Theme.surface;
@@ -126,7 +130,7 @@ component Field inherits Rectangle {
     animate border-color { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
     forward-focus: input;
     // ui-polish §4: text starts as far from the edge as the capitals sit from the top.
-    property <length> px: (40px - hint.font-metrics.cap-height) / 2;
+    out property <length> px: (40px - hint.font-metrics.cap-height) / 2;
     Rectangle {
         x: root.px; y: 0px; width: parent.width - 2 * root.px; height: parent.height; clip: true;
         hint := Text { x: 0px; y: 0px; width: parent.width; height: parent.height; horizontal-alignment: left; text: root.text == "" ? root.placeholder-text : ""; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
@@ -138,12 +142,50 @@ component Field inherits Rectangle {
             selection-background-color: Theme.accent.with-alpha(0.28);
             selection-foreground-color: Theme.text;
             accepted => { root.accepted(); }
+            edited => { root.edited(self.text); }
             cursor-position-changed(pos) => {
                 if pos.x + self.x < 0px { self.x = -pos.x; }
                 else if pos.x + self.x > parent.width - 2px { self.x = parent.width - pos.x - 2px; }
             }
         }
     }
+}
+
+// One row of the folder sidebar: a file, a folder, or a search result.
+component SidebarItem inherits Rectangle {
+    in property <SideRow> item;
+    in property <bool> current;
+    // Text starts where the search field's text does (ui-polish §5).
+    in property <length> inset;
+    callback clicked;
+    private property <length> indent: root.inset + root.item.depth * 12px;
+    height: 28px;
+    border-radius: 8px;
+    background: touch.pressed ? Theme.accent.with-alpha(0.22) : root.current ? Theme.accent.with-alpha(0.14) : touch.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
+    animate background { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+    if root.item.kind == 1 || root.item.kind == 2: Path {
+        // Shifted 2px left so the collapsed chevron's ink starts where the
+        // search field's text does; the open one is centred on the same column.
+        x: root.indent - 2px; y: (parent.height - 8px) / 2; width: 8px; height: 8px;
+        viewbox-width: 8; viewbox-height: 8;
+        commands: root.item.kind == 2 ? "M 1 2.5 L 4 5.5 L 7 2.5" : "M 2.5 1 L 5.5 4 L 2.5 7";
+        stroke: Theme.muted; stroke-width: 1.25px;
+    }
+    name := Text {
+        x: root.item.kind == 3 ? root.inset : root.indent + 16px;
+        width: parent.width - self.x - root.inset - (detail.text == "" ? 0px : detail.width + 8px);
+        height: parent.height;
+        text: root.item.text;
+        color: root.item.kind == 4 ? Theme.muted : root.current ? Theme.accent : Theme.text;
+        font-size: 13px; vertical-alignment: center; overflow: elide;
+    }
+    detail := Text {
+        x: parent.width - self.width - root.inset; width: min(self.preferred-width, parent.width / 2);
+        height: parent.height;
+        text: root.item.detail; color: Theme.muted; font-size: 11px;
+        horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
 }
 
 export component AppWindow inherits Window {
@@ -169,6 +211,7 @@ export component AppWindow inherits Window {
     in-out property <bool> dirty;
     in-out property <bool> dark-theme: true;
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; root.syntax-changed(); }
+    init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     in-out property <string> status: "Ready";
     in-out property <string> position-label: "Ln 1, Col 1";
     in-out property <string> format-label: "UTF-8 · LF";
@@ -188,6 +231,55 @@ export component AppWindow inherits Window {
     in-out property <bool> font-dialog-open;
     callback font-menu-requested;
     callback font-picked(int);
+    // Rebindable shortcuts; Rust owns the key map.
+    in-out property <[ShortcutRow]> shortcuts: [];
+    in-out property <int> shortcut-revision;
+    in-out property <bool> shortcuts-open;
+    private property <string> recording;
+    pure callback key-combo(string, bool, bool, bool, bool) -> string;
+    pure callback command-for(string) -> string;
+    pure callback keys-for(string, int) -> string;
+    callback bind-shortcut(string, string);
+    callback reset-shortcuts;
+    changed shortcuts-open => { root.recording = ""; if root.shortcuts-open { root.menu = 0; shortcut-dialog.focus(); } else { editor.focus(); } }
+    // The open folder; empty name means none.
+    in-out property <string> folder-name;
+    in-out property <bool> sidebar-visible: true;
+    in-out property <[SideRow]> tree: [];
+    in-out property <[SideRow]> hits: [];
+    in-out property <string> hits-status;
+    in-out property <string> folder-query <=> folder-search.text;
+    callback tree-clicked(int);
+    callback hit-clicked(int);
+    callback search-folder(string);
+    private property <bool> show-sidebar: root.folder-name != "" && root.sidebar-visible;
+    private property <bool> folder-focus-pending;
+    public function open-folder-search() {
+        if root.folder-name == "" { root.status = "Open a folder to search in it"; return; }
+        root.sidebar-visible = true; root.menu = 0; root.folder-focus-pending = true; root.focus-folder-search-when-shown();
+    }
+    function focus-folder-search-when-shown() {
+        if root.folder-focus-pending && sidebar.width > 8px { root.folder-focus-pending = false; folder-search.focus(); }
+    }
+    in-out property <bool> show-minimap: true;
+    pure callback minimap-image(string, string, bool, int, float, float, color) -> image;
+    // Shortcut commands run here so menus and keys share one path.
+    public function run-command(id: string) -> bool {
+        if id == "new" || id == "open" || id == "open-folder" || id == "save" || id == "save-as" || id == "quit" { root.action(id); return true; }
+        if id == "undo" || id == "redo" { root.history-command(id == "redo"); return true; }
+        if id == "find" { root.open-find(); return true; }
+        if id == "search-folder" { root.open-folder-search(); return true; }
+        if id == "sidebar" { root.sidebar-visible = !root.sidebar-visible; if !root.sidebar-visible { editor.focus(); } return true; }
+        if id == "minimap" { root.show-minimap = !root.show-minimap; return true; }
+        if id == "wrap" { root.wrap-lines = !root.wrap-lines; return true; }
+        if id == "larger" { root.font-pixels = min(36, root.font-pixels + 1); return true; }
+        if id == "smaller" { root.font-pixels = max(10, root.font-pixels - 1); return true; }
+        if id == "reset-size" { root.font-pixels = 16; return true; }
+        return false;
+    }
+    function shortcut(event: KeyEvent) -> bool {
+        return root.run-command(root.command-for(root.key-combo(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta)));
+    }
     in-out property <length> context-x;
     in-out property <length> context-y;
     in-out property <bool> wrap-lines: true;
@@ -265,7 +357,7 @@ export component AppWindow inherits Window {
     public function select-range(start: int, end: int) { editor.set-selection-offsets(start, end); editor.focus(); }
     public function focus-editor() { editor.focus(); }
     public function open-context-menu(px: float, py: float) {
-        if !root.io-busy && root.dialog-kind == 0 && !root.font-dialog-open {
+        if !root.io-busy && root.dialog-kind == 0 && !root.font-dialog-open && !root.shortcuts-open {
             root.context-x = px * 1px;
             root.context-y = py * 1px;
             root.menu = 4;
@@ -354,13 +446,7 @@ export component AppWindow inherits Window {
             return reject;
         }
         key-pressed(event) => {
-            if event.modifiers.control {
-                if event.text.to-lowercase() == "s" { root.action(event.modifiers.shift ? "save-as" : "save"); return accept; }
-                if event.text.to-lowercase() == "o" { root.action("open"); return accept; }
-                if event.text.to-lowercase() == "n" { root.action("new"); return accept; }
-                if event.text.to-lowercase() == "q" { root.action("quit"); return accept; }
-                if event.text.to-lowercase() == "f" || event.text.to-lowercase() == "h" { root.open-find(); return accept; }
-            }
+            if root.shortcut(event) { return accept; }
             if event.text == Key.Escape { root.menu = 0; root.find-open = false; editor.focus(); return accept; }
             return reject;
         }
@@ -377,6 +463,70 @@ export component AppWindow inherits Window {
                     MenuTab { label: "Find"; ink-l: 1.26px; ink-r: 1.1px; active: root.find-open; clicked => { root.toggle-find(); } }
                 }
             }
+            HorizontalLayout {
+                vertical-stretch: 1; spacing: 0px;
+                // ui-polish §2: the sidebar slides open; its content keeps its
+                // width so nothing reflows while it moves.
+                sidebar := Rectangle {
+                    width: root.show-sidebar ? 248px : 0px;
+                    animate width { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+                    changed width => { root.focus-folder-search-when-shown(); }
+                    visible: self.width > 0px;
+                    clip: true;
+                    background: Theme.container;
+                    VerticalLayout {
+                        x: 0px; width: 248px;
+                        padding: 8px; spacing: 8px;
+                        Rectangle {
+                            height: 28px;
+                            Text {
+                                x: folder-search.px; width: parent.width - 2 * folder-search.px;
+                                text: root.folder-name; color: Theme.text; font-size: 13px; font-weight: 600;
+                                vertical-alignment: center; overflow: elide;
+                            }
+                        }
+                        folder-search := Field {
+                            placeholder-text: "Search in folder";
+                            edited => { folder-timer.running = true; folder-timer.restart(); }
+                            accepted => { folder-timer.running = false; root.search-folder(self.text); }
+                        }
+                        if root.folder-query != "" && root.hits-status != "": Rectangle {
+                            height: 16px;
+                            Text {
+                                x: folder-search.px; text: root.hits-status; color: Theme.muted; font-size: 11px;
+                                vertical-alignment: center; height: parent.height;
+                            }
+                        }
+                        side-list := ScrollView {
+                            thumb-color: Theme.muted.with-alpha(0.45);
+                            animated: root.smooth-caret;
+                            vertical-stretch: 1;
+                            content-width: self.visible-width;
+                            content-height: side-rows.preferred-height;
+                            side-rows := VerticalLayout {
+                                width: side-list.visible-width; spacing: 0px;
+                                if root.folder-query == "": VerticalLayout {
+                                    spacing: 0px;
+                                    for row in root.tree: SidebarItem {
+                                        item: row; inset: folder-search.px;
+                                        current: row.path == root.document-path;
+                                        clicked => { root.tree-clicked(row.index); }
+                                    }
+                                }
+                                if root.folder-query != "": VerticalLayout {
+                                    spacing: 0px;
+                                    for row in root.hits: SidebarItem {
+                                        item: row; inset: folder-search.px;
+                                        clicked => { root.hit-clicked(row.index); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                folder-timer := Timer { interval: 250ms; running: false; triggered => { self.running = false; root.search-folder(root.folder-query); } }
+                VerticalLayout {
+                    spacing: 0px; horizontal-stretch: 1;
             // One 8px margin and gutter on every side; slides open under the menu bar.
             find-bar := Rectangle {
                 visible: root.find-open || self.height > 0px;
@@ -416,6 +566,8 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+                    HorizontalLayout {
+                        spacing: 0px; vertical-stretch: 1;
             Rectangle {
                 horizontal-stretch: 1; vertical-stretch: 1;
                 clip: true;
@@ -482,7 +634,7 @@ export component AppWindow inherits Window {
                         color: Theme.text;
                         single-line: false;
                         wrap: root.wrap-lines ? word-wrap : no-wrap;
-                        enabled: root.dialog-kind == 0 && !root.io-busy && !root.font-dialog-open;
+                        enabled: root.dialog-kind == 0 && !root.io-busy && !root.font-dialog-open && !root.shortcuts-open;
                         text-cursor-width: root.smooth-caret ? 0px : -1px;
                         selection-background-color: Theme.accent.with-alpha(0.28);
                         selection-foreground-color: Theme.text;
@@ -507,18 +659,7 @@ export component AppWindow inherits Window {
                         }
                         key-pressed(event) => {
                             if (event.text == Key.Tab || event.text == Key.Backtab) && !event.modifiers.control { root.indent-lines(event.modifiers.shift || event.text == Key.Backtab); return accept; }
-                            if event.modifiers.control {
-                                if event.text.to-lowercase() == "z" { root.history-command(event.modifiers.shift); return accept; }
-                                if event.text.to-lowercase() == "y" { root.history-command(true); return accept; }
-                                if event.text.to-lowercase() == "s" { root.action(event.modifiers.shift ? "save-as" : "save"); return accept; }
-                                if event.text.to-lowercase() == "o" { root.action("open"); return accept; }
-                                if event.text.to-lowercase() == "n" { root.action("new"); return accept; }
-                                if event.text.to-lowercase() == "q" { root.action("quit"); return accept; }
-                                if event.text.to-lowercase() == "f" || event.text.to-lowercase() == "h" { root.open-find(); return accept; }
-                                if event.text == "+" || event.text == "=" { root.font-pixels = min(36, root.font-pixels + 1); return accept; }
-                                if event.text == "-" { root.font-pixels = max(10, root.font-pixels - 1); return accept; }
-                                if event.text == "0" { root.font-pixels = 16; return accept; }
-                            }
+                            if root.shortcut(event) { return accept; }
                             if event.text == Key.Escape { root.menu = 0; root.find-open = false; return accept; }
                             return reject;
                         }
@@ -529,6 +670,59 @@ export component AppWindow inherits Window {
                         border-radius: 1px; background: Theme.accent;
                         opacity: root.blink;
                         visible: editor.has-focus && root.cursor-offset == root.anchor-offset;
+                    }
+                }
+            }
+                        // VS Code style overview: 2px per line, 1px per column.
+                        minimap := Rectangle {
+                            width: root.show-minimap ? 96px : 0px;
+                            animate width { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+                            visible: self.width > 0px;
+                            clip: true;
+                            private property <length> content-h: scroll.content-height;
+                            private property <length> view-h: scroll.visible-height;
+                            private property <length> range: max(0px, self.content-h - self.view-h);
+                            private property <float> frac: self.range > 0px ? -scroll.content-y / self.range : 0;
+                            private property <length> map-h: max(1, root.active-lines) * 2px;
+                            // Past one screen of map, the map itself scrolls with the editor.
+                            private property <length> map-top: max(0px, self.map-h - self.height) * self.frac;
+                            private property <length> slider-h: min(self.height, self.map-h * self.view-h / max(1px, self.content-h));
+                            private property <length> travel: self.range / max(1px, self.content-h) * self.map-h - max(0px, self.map-h - self.height);
+                            private property <length> slider-y: self.frac * self.travel;
+                            map-image := Image {
+                                private property <int> first: floor(minimap.map-top / 2px);
+                                x: 8px; y: self.first * 2px - minimap.map-top;
+                                width: 80px; height: minimap.height + 2px;
+                                image-rendering: pixelated;
+                                source: root.minimap-image(root.document-text, root.document-name, root.dark-theme, self.first, 80, self.height / 1px, Theme.text);
+                            }
+                            Rectangle {
+                                y: minimap.slider-y; height: minimap.slider-h;
+                                visible: minimap.range > 0px;
+                                background: Theme.muted.with-alpha(map-touch.pressed ? 0.16 : map-touch.has-hover ? 0.12 : 0.06);
+                                animate background { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+                            }
+                            map-touch := TouchArea {
+                                private property <length> grab-y;
+                                private property <length> grab-scroll;
+                                function scroll-to(value: length) { scroll.content-y = -max(0px, min(minimap.range, value)); }
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && minimap.travel > 0px {
+                                        // A press off the slider centres it under the pointer, then drags.
+                                        if self.mouse-y < minimap.slider-y || self.mouse-y > minimap.slider-y + minimap.slider-h {
+                                            self.scroll-to((self.mouse-y - minimap.slider-h / 2) / minimap.travel * minimap.range);
+                                        }
+                                        self.grab-y = self.mouse-y; self.grab-scroll = -scroll.content-y;
+                                    }
+                                }
+                                moved => {
+                                    if self.pressed && minimap.travel > 0px {
+                                        self.scroll-to(self.grab-scroll + (self.mouse-y - self.grab-y) / minimap.travel * minimap.range);
+                                    }
+                                }
+                                scroll-event(e) => { self.scroll-to(-scroll.content-y - e.delta-y); return accept; }
+                            }
+                        }
                     }
                 }
             }
@@ -584,24 +778,30 @@ export component AppWindow inherits Window {
             changed height => { root.menu-h = self.height; }
             menu-rows := VerticalLayout {
                 padding: 8px; spacing: 2px;
-                if root.menu == 1: MenuAction { label: "New"; shortcut: "Ctrl + N"; clicked => { root.action("new"); } }
-                if root.menu == 1: MenuAction { label: "Open…"; shortcut: "Ctrl + O"; clicked => { root.action("open"); } }
-                if root.menu == 1: MenuAction { label: "Save"; shortcut: "Ctrl + S"; clicked => { root.action("save"); } }
-                if root.menu == 1: MenuAction { label: "Save as…"; shortcut: "Ctrl + Shift + S"; clicked => { root.action("save-as"); } }
-                if root.menu == 1: MenuAction { label: "Quit"; shortcut: "Ctrl + Q"; clicked => { root.action("quit"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Undo"; shortcut: "Ctrl + Z"; clicked => { root.edit-command("undo"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Redo"; shortcut: "Ctrl + Shift + Z"; clicked => { root.edit-command("redo"); } }
+                if root.menu == 1: MenuAction { label: "New"; shortcut: root.keys-for("new", root.shortcut-revision); clicked => { root.action("new"); } }
+                if root.menu == 1: MenuAction { label: "Open…"; shortcut: root.keys-for("open", root.shortcut-revision); clicked => { root.action("open"); } }
+                if root.menu == 1: MenuAction { label: "Open folder…"; shortcut: root.keys-for("open-folder", root.shortcut-revision); clicked => { root.action("open-folder"); } }
+                if root.menu == 1 && root.folder-name != "": MenuAction { label: "Close folder"; clicked => { root.action("close-folder"); } }
+                if root.menu == 1: MenuAction { label: "Save"; shortcut: root.keys-for("save", root.shortcut-revision); clicked => { root.action("save"); } }
+                if root.menu == 1: MenuAction { label: "Save as…"; shortcut: root.keys-for("save-as", root.shortcut-revision); clicked => { root.action("save-as"); } }
+                if root.menu == 1: MenuAction { label: "Quit"; shortcut: root.keys-for("quit", root.shortcut-revision); clicked => { root.action("quit"); } }
+                if root.menu == 2 || root.menu == 4: MenuAction { label: "Undo"; shortcut: root.keys-for("undo", root.shortcut-revision); clicked => { root.edit-command("undo"); } }
+                if root.menu == 2 || root.menu == 4: MenuAction { label: "Redo"; shortcut: root.keys-for("redo", root.shortcut-revision); clicked => { root.edit-command("redo"); } }
                 if root.menu == 2 || root.menu == 4: MenuAction { label: "Cut"; enabled: root.cursor-offset != root.anchor-offset; shortcut: "Ctrl + X"; clicked => { root.edit-command("cut"); } }
                 if root.menu == 2 || root.menu == 4: MenuAction { label: "Copy"; enabled: root.cursor-offset != root.anchor-offset; shortcut: "Ctrl + C"; clicked => { root.edit-command("copy"); } }
                 if root.menu == 2 || root.menu == 4: MenuAction { label: "Paste"; shortcut: "Ctrl + V"; clicked => { root.edit-command("paste"); } }
                 if root.menu == 2 || root.menu == 4: MenuAction { label: "Select all"; shortcut: "Ctrl + A"; clicked => { root.edit-command("select-all"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Find / replace"; shortcut: "Ctrl + F"; clicked => { root.open-find(); } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Word wrap"; checked: root.wrap-lines; clicked => { root.wrap-lines = !root.wrap-lines; } }
+                if root.menu == 2 || root.menu == 4: MenuAction { label: "Find / replace"; shortcut: root.keys-for("find", root.shortcut-revision); clicked => { root.open-find(); } }
+                if root.menu == 2: MenuAction { label: "Search in folder"; enabled: root.folder-name != ""; shortcut: root.keys-for("search-folder", root.shortcut-revision); clicked => { root.open-folder-search(); } }
+                if root.menu == 3: MenuAction { reserve-check: true; label: "Word wrap"; checked: root.wrap-lines; shortcut: root.keys-for("wrap", root.shortcut-revision); clicked => { root.wrap-lines = !root.wrap-lines; } }
                 if root.menu == 3: MenuAction { reserve-check: true; label: "Line numbers"; checked: root.show-lines; clicked => { root.show-lines = !root.show-lines; } }
+                if root.menu == 3: MenuAction { reserve-check: true; label: "Minimap"; checked: root.show-minimap; shortcut: root.keys-for("minimap", root.shortcut-revision); clicked => { root.show-minimap = !root.show-minimap; } }
+                if root.menu == 3: MenuAction { reserve-check: true; label: "Sidebar"; enabled: root.folder-name != ""; checked: root.show-sidebar; shortcut: root.keys-for("sidebar", root.shortcut-revision); clicked => { root.run-command("sidebar"); } }
                 if root.menu == 3: MenuAction { reserve-check: true; label: "Smooth animations"; checked: root.smooth-caret; clicked => { root.smooth-caret = !root.smooth-caret; } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Larger text"; shortcut: "Ctrl + Plus"; clicked => { root.font-pixels = min(36, root.font-pixels + 1); } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Smaller text"; shortcut: "Ctrl + −"; clicked => { root.font-pixels = max(10, root.font-pixels - 1); } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Editor font…"; clicked => { root.menu = 0; root.font-menu-requested(); } }
+                if root.menu == 3: MenuAction { reserve-check: true; label: "Larger text"; shortcut: root.keys-for("larger", root.shortcut-revision); clicked => { root.font-pixels = min(36, root.font-pixels + 1); } }
+                if root.menu == 3: MenuAction { reserve-check: true; label: "Smaller text"; shortcut: root.keys-for("smaller", root.shortcut-revision); clicked => { root.font-pixels = max(10, root.font-pixels - 1); } }
+                if root.menu == 3: MenuAction { reserve-check: true; label: "Code font…"; clicked => { root.menu = 0; root.font-menu-requested(); } }
+                if root.menu == 3: MenuAction { reserve-check: true; label: "Keyboard shortcuts…"; clicked => { root.shortcuts-open = true; } }
                 if root.menu == 3: MenuAction { reserve-check: true; label: "About RPad"; clicked => { root.action("about"); } }
             }
         }
@@ -622,8 +822,8 @@ export component AppWindow inherits Window {
                 background: Theme.container; border-radius: 16px;
                 VerticalLayout {
                     padding: 24px; spacing: 12px;
-                    Text { text: "Editor font"; font-size: 22px; color: Theme.text; }
-                    Text { text: "Choose an installed font or use the automatic system font."; color: Theme.muted; wrap: word-wrap; font-size: 13px; }
+                    Text { text: "Code font"; font-size: 22px; color: Theme.text; }
+                    Text { text: "Choose an installed monospaced font or use the automatic system font."; color: Theme.muted; wrap: word-wrap; font-size: 13px; }
                     ComboBox {
                         model: root.font-families;
                         current-index <=> root.font-index;
@@ -643,6 +843,77 @@ export component AppWindow inherits Window {
                         Action { label: "Cancel"; clicked => { root.font-dialog-open = false; editor.focus(); } }
                         Action { label: "Apply"; filled: true; clicked => { root.font-picked(root.font-index); root.font-dialog-open = false; editor.focus(); } }
                     }
+                }
+            }
+        }
+    }
+    shortcut-dialog := FocusScope {
+        visible: root.shortcuts-open;
+        private property <float> reveal: root.shortcuts-open ? 1 : 0;
+        animate reveal { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+        key-pressed(event) => {
+            if root.recording != "" {
+                if event.text == Key.Escape { root.recording = ""; return accept; }
+                if event.text == Key.Backspace && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                    root.bind-shortcut(root.recording, ""); root.recording = ""; return accept;
+                }
+                let keys = root.key-combo(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
+                if keys != "" { root.bind-shortcut(root.recording, keys); root.recording = ""; }
+                return accept;
+            }
+            if event.text == Key.Escape || event.text == Key.Return { root.shortcuts-open = false; }
+            // Nothing beneath the dialog runs while it is open.
+            return accept;
+        }
+        Rectangle {
+            background: #0008;
+            opacity: shortcut-dialog.reveal;
+            TouchArea {}
+        }
+        Rectangle {
+            width: min(parent.width - 32px, 520px);
+            height: floor(min(parent.height - 32px, 600px) / 1px) * 1px;
+            x: floor((parent.width - self.width) / 2 / 1px) * 1px;
+            y: floor((parent.height - self.height) / 2 / 1px) * 1px + (1 - shortcut-dialog.reveal) * 8px;
+            opacity: shortcut-dialog.reveal;
+            background: Theme.container; border-radius: 16px;
+            // Rows put their text 12px in, like menu rows; the 12px outer
+            // padding brings that text to the card's 24px margin.
+            VerticalLayout {
+                padding: 12px; padding-top: 24px; padding-bottom: 24px; spacing: 12px;
+                VerticalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 12px;
+                    Text { text: "Keyboard shortcuts"; font-size: 22px; color: Theme.text; }
+                    Text { text: "Click a command, then press its new keys. Backspace removes a shortcut and Escape cancels."; color: Theme.muted; wrap: word-wrap; font-size: 13px; }
+                }
+                shortcut-list := ScrollView {
+                    thumb-color: Theme.muted.with-alpha(0.45);
+                    animated: root.smooth-caret;
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: shortcut-rows.preferred-height;
+                    shortcut-rows := VerticalLayout {
+                        width: shortcut-list.visible-width; spacing: 0px;
+                        for row in root.shortcuts: Rectangle {
+                            height: 36px; border-radius: 8px;
+                            background: root.recording == row.id ? Theme.accent.with-alpha(0.14) : row-touch.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
+                            animate background { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+                            Text { x: 12px; height: parent.height; text: row.label; color: Theme.text; font-size: 13px; vertical-alignment: center; }
+                            Text {
+                                x: parent.width - self.width - 12px; width: self.preferred-width; height: parent.height;
+                                text: root.recording == row.id ? "Press keys…" : row.keys == "" ? "None" : row.keys;
+                                color: root.recording == row.id ? Theme.accent : Theme.muted; font-size: 12px;
+                                horizontal-alignment: right; vertical-alignment: center;
+                            }
+                            row-touch := TouchArea { clicked => { root.recording = root.recording == row.id ? "" : row.id; shortcut-dialog.focus(); } }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px;
+                    alignment: end; spacing: 8px;
+                    Action { label: "Reset all"; clicked => { root.recording = ""; root.reset-shortcuts(); } }
+                    Action { label: "Done"; filled: true; clicked => { root.shortcuts-open = false; } }
                 }
             }
         }

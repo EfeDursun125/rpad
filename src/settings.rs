@@ -15,6 +15,9 @@ pub struct Settings {
     font_family: String,
     window_width: u32,
     window_height: u32,
+    minimap: bool,
+    sidebar: bool,
+    keys: crate::keymap::Keymap,
 }
 
 impl Settings {
@@ -37,6 +40,9 @@ impl Settings {
             smooth: ui.get_smooth_caret(),
             font_size: ui.get_font_pixels(),
             font_family: ui.get_font_override().to_string(),
+            minimap: ui.get_show_minimap(),
+            sidebar: ui.get_sidebar_visible(),
+            keys: crate::keymap::current(),
         }
     }
 
@@ -61,6 +67,9 @@ impl Settings {
         ui.set_smooth_caret(self.smooth);
         ui.set_font_pixels(self.font_size);
         ui.set_font_override(self.font_family.as_str().into());
+        ui.set_show_minimap(self.minimap);
+        ui.set_sidebar_visible(self.sidebar);
+        crate::keymap::install(ui, self.keys.clone());
         if !self.font_family.is_empty() {
             ui.set_editor_font(self.font_family.as_str().into());
             ui.set_editor_font_weight(400);
@@ -101,6 +110,19 @@ impl Settings {
                 "font_family" => {
                     defaults.font_family = value.trim().to_owned();
                 }
+                "minimap" => {
+                    if let Ok(value) = value.trim().parse() {
+                        defaults.minimap = value;
+                    }
+                }
+                "sidebar" => {
+                    if let Ok(value) = value.trim().parse() {
+                        defaults.sidebar = value;
+                    }
+                }
+                key if key.starts_with("key.") => {
+                    defaults.keys.bind(&key[4..], value.trim());
+                }
                 "window_width" => {
                     if let Ok(value) = value.trim().parse::<u32>() {
                         defaults.window_width = value.clamp(540, 16384);
@@ -136,6 +158,10 @@ impl Settings {
             self.window_height,
             self.font_family.replace(['\r', '\n'], "")
         )?;
+        writeln!(file, "minimap={}\nsidebar={}", self.minimap, self.sidebar)?;
+        for (command, keys) in self.keys.changed() {
+            writeln!(file, "key.{command}={keys}")?;
+        }
         file.as_file().sync_all()?;
         file.persist(path).map_err(|error| error.error)?;
 
@@ -223,6 +249,14 @@ mod tests {
             font_family: "JetBrains Mono".into(),
             window_width: 1140,
             window_height: 820,
+            minimap: false,
+            sidebar: false,
+            keys: {
+                let mut keys = crate::keymap::Keymap::default();
+                keys.bind("sidebar", "Ctrl+Shift+E");
+                keys.bind("minimap", "");
+                keys
+            },
         };
         expected.save(&path).unwrap();
         let defaults = Settings {
@@ -233,6 +267,9 @@ mod tests {
             font_family: String::new(),
             window_width: 980,
             window_height: 700,
+            minimap: true,
+            sidebar: true,
+            keys: Default::default(),
         };
         assert_eq!(Settings::load(&path, defaults), expected);
 

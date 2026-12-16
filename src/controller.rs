@@ -1,4 +1,4 @@
-use crate::{document::Document, install_document, refresh, AppWindow};
+use crate::{document::Document, folder, install_document, refresh, AppWindow};
 use slint::{CloseRequestResponse, ComponentHandle};
 use std::{
     cell::{Cell, RefCell},
@@ -13,11 +13,17 @@ enum Pending {
     Quit,
 }
 
+/// A file to open in place of the picker, and the match to select in it
+/// (1-based line, byte range within that line).
+type Target = (PathBuf, Option<(usize, usize, usize)>);
+
 pub struct Controller {
     ui: slint::Weak<AppWindow>,
     document: Rc<RefCell<Document>>,
     pending: Cell<Option<Pending>>,
     busy: Cell<bool>,
+    target: RefCell<Option<Target>>,
+    pub folder: Rc<RefCell<folder::Tree>>,
 }
 impl Controller {
     pub fn new(ui: &AppWindow, document: Rc<RefCell<Document>>) -> Rc<Self> {
@@ -26,6 +32,8 @@ impl Controller {
             document,
             pending: Cell::new(None),
             busy: Cell::new(false),
+            target: RefCell::new(None),
+            folder: Rc::new(RefCell::new(folder::Tree::default())),
         })
     }
     fn dialog(&self, kind: i32, title: &str, body: &str) {
@@ -37,6 +45,7 @@ impl Controller {
     }
     fn error(&self, title: &str, body: &str) {
         self.pending.set(None);
+        self.target.borrow_mut().take();
         self.dialog(2, title, body);
     }
     fn set_busy(&self, busy: bool) {
@@ -76,6 +85,11 @@ impl Controller {
             return;
         }
         match action {
+            "open-folder" => self.open_folder(),
+            "close-folder" => {
+                *self.folder.borrow_mut() = folder::Tree::default();
+                crate::show_folder(&ui, &self.folder.borrow());
+            }
             "save" => self.save(false),
             "save-as" => self.save(true),
             "about" => self.dialog(
@@ -88,6 +102,21 @@ impl Controller {
             ),
             _ => {}
         }
+    }
+    /// Opens `path` from the sidebar, asking about unsaved changes first.
+    pub fn open_path(self: &Rc<Self>, path: PathBuf, select: Option<(usize, usize, usize)>) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        if self.busy.get() || ui.get_dialog_kind() != 0 {
+            return;
+        }
+        if self.document.borrow().path.as_ref() == Some(&path) {
+            select_hit(&ui, select);
+            return;
+        }
+        *self.target.borrow_mut() = Some((path, select));
+        self.request("open");
     }
     pub fn respond(self: &Rc<Self>, response: &str) {
         let Some(ui) = self.ui.upgrade() else {
@@ -112,6 +141,7 @@ impl Controller {
             }
             _ => {
                 self.pending.set(None);
+                self.target.borrow_mut().take();
                 ui.invoke_focus_editor();
             }
         }
@@ -152,10 +182,18 @@ impl Controller {
         // Rc stays on the event-loop thread. Only Send data crosses to the worker.
         let (tx, rx) = std::sync::mpsc::channel();
         let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let (target, select) = self.target.borrow_mut().take().unzip();
+        let select = select.flatten();
+        let start = self.folder.borrow().root.clone();
         std::thread::spawn(move || {
-            let opened = rfd::FileDialog::new()
-                .set_title("Open text file")
-                .pick_file()
+            let opened = target
+                .or_else(|| {
+                    let mut dialog = rfd::FileDialog::new().set_title("Open text file");
+                    if let Some(start) = start {
+                        dialog = dialog.set_directory(start);
+                    }
+                    dialog.pick_file()
+                })
                 .map(|path| {
                     Document::open_with_progress(&path, |loaded, total| {
                         let _ = progress_tx.send((loaded, total));
@@ -183,6 +221,7 @@ impl Controller {
                         Some(Ok(document)) => {
                             if let Some(ui) = handler.ui.upgrade() {
                                 install_document(&ui, &handler.document, document);
+                                select_hit(&ui, select);
                             }
                         }
                         Some(Err(error)) => handler.error("Could not open", &error),
@@ -234,6 +273,9 @@ impl Controller {
                         if let Some(ui) = handler.ui.upgrade() {
                             refresh(&ui, &handler.document.borrow());
                             ui.set_status("Saved".into());
+                            // A Save as may have added a file to the open folder.
+                            handler.folder.borrow_mut().refresh();
+                            crate::show_folder(&ui, &handler.folder.borrow());
                         }
                         if let Some(operation) = handler.pending.take() {
                             handler.execute(operation);
@@ -259,12 +301,53 @@ impl Controller {
             }
         });
     }
+    fn open_folder(self: &Rc<Self>) {
+        self.set_busy(true);
+        let handler = self.clone();
+        let start = self.folder.borrow().root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Open folder");
+            if let Some(start) = start {
+                dialog = dialog.set_directory(start);
+            }
+            let _ = tx.send(dialog.pick_folder());
+        });
+        Self::poll(move || match rx.try_recv() {
+            Ok(picked) => {
+                handler.set_busy(false);
+                if let Some(ui) = handler.ui.upgrade() {
+                    if let Some(path) = picked {
+                        handler.folder.borrow_mut().open(path);
+                        crate::show_folder(&ui, &handler.folder.borrow());
+                    }
+                    ui.invoke_focus_editor();
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(_) => {
+                handler.set_busy(false);
+                handler.error("Could not open folder", "The folder chooser could not finish.");
+                true
+            }
+        });
+    }
     fn poll(mut callback: impl FnMut() -> bool + 'static) {
         slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
             if !callback() {
                 Self::poll(callback);
             }
         });
+    }
+}
+/// Selects a folder-search match in the document that was just opened.
+fn select_hit(ui: &AppWindow, select: Option<(usize, usize, usize)>) {
+    if let Some((line, start, end)) = select {
+        let text = ui.get_document_text();
+        let from = folder::offset(&text, line, start);
+        let to = folder::offset(&text, line, end);
+        ui.invoke_select_range(from as i32, to as i32);
     }
 }
 fn choose_save_path(existing: Option<&PathBuf>) -> Option<PathBuf> {

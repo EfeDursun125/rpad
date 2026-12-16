@@ -12,6 +12,7 @@ slint = { version = "=1.18.1", default-features = false, features = ["std", "bac
 rfd = "0.15.4"
 tempfile = "3"
 libc = "0.2"
+read-fonts = "0.41"
 
 [build-dependencies]
 winresource = "0.1"

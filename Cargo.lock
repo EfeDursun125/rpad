@@ -3669,6 +3669,7 @@ dependencies = [
  "i-slint-backend-testing",
  "i-slint-core",
  "libc",
+ "read-fonts",
  "rfd",
  "slint",
  "slint-build",

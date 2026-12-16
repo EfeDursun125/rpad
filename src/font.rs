@@ -313,6 +313,55 @@ pub fn detect_ui() -> Option<EditorFont> {
 }
 
 /// Enumerate the same system font collection used by Slint's renderer.
+/// Installed families whose regular face is monospaced, for the code font picker.
+pub fn monospace_families() -> Vec<String> {
+    use i_slint_core::textlayout::sharedparley::fontique::{
+        Collection, CollectionOptions, SourceCache,
+    };
+    let mut collection = Collection::new(CollectionOptions::default());
+    let mut cache = SourceCache::default();
+    let all = families();
+    let mono: Vec<String> = all
+        .iter()
+        .filter(|name| {
+            collection
+                .family_by_name(name)
+                .and_then(|family| family.default_font().cloned())
+                .and_then(|font| {
+                    let data = font.load(Some(&mut cache))?;
+                    Some(is_monospace(data.as_ref(), font.index()))
+                })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    // A system without readable font files still gets a choice.
+    if mono.is_empty() {
+        all
+    } else {
+        mono
+    }
+}
+
+fn is_monospace(data: &[u8], index: u32) -> bool {
+    use read_fonts::{FontRef, TableProvider};
+    let Ok(font) = FontRef::from_index(data, index) else {
+        return false;
+    };
+    if font.post().is_ok_and(|post| post.is_fixed_pitch() != 0) {
+        return true;
+    }
+    // Some coding fonts leave isFixedPitch unset, so compare a few advances.
+    let (Ok(cmap), Ok(hmtx)) = (font.cmap(), font.hmtx()) else {
+        return false;
+    };
+    let advance = |ch: char| cmap.map_codepoint(ch).and_then(|glyph| hmtx.advance(glyph));
+    match (advance('i'), advance('M'), advance('0')) {
+        (Some(i), Some(m), Some(zero)) => i > 0 && i == m && m == zero,
+        _ => false,
+    }
+}
+
 pub fn families() -> Vec<String> {
     use i_slint_core::textlayout::sharedparley::fontique::{Collection, CollectionOptions};
     let mut collection = Collection::new(CollectionOptions::default());

@@ -2,10 +2,13 @@
 mod controller;
 mod document;
 mod edit;
+mod folder;
 mod font;
 mod history;
 mod indent;
+mod keymap;
 mod lines;
+mod minimap;
 mod recovery;
 mod scheduling;
 mod search;
@@ -132,6 +135,169 @@ fn install_document(ui: &AppWindow, state: &Rc<RefCell<Document>>, doc: Document
     ui.set_search_status("".into());
     ui.set_status("Ready".into());
 }
+/// Shows the open folder's tree in the sidebar (or hides the sidebar).
+pub fn show_folder(ui: &AppWindow, tree: &folder::Tree) {
+    let name = tree
+        .root
+        .as_ref()
+        .map(|root| {
+            root.file_name()
+                .map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if ui.get_folder_name() != name.as_str() {
+        ui.set_folder_query("".into());
+        ui.set_hits(Default::default());
+        ui.set_hits_status("".into());
+        ui.set_folder_name(name.into());
+    }
+    let rows: Vec<SideRow> = tree
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| SideRow {
+            kind: if !entry.dir {
+                0
+            } else if entry.expanded {
+                2
+            } else {
+                1
+            },
+            depth: entry.depth as i32,
+            text: entry.name.as_str().into(),
+            detail: "".into(),
+            path: entry.path.display().to_string().into(),
+            index: index as i32,
+        })
+        .collect();
+    ui.set_tree(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+thread_local! {
+    // The current folder search results; rows in the sidebar index into them.
+    static HITS: RefCell<Vec<folder::Hit>> = RefCell::default();
+}
+
+fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
+    let weak = ui.as_weak();
+    let handler = controller.clone();
+    ui.on_tree_clicked(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let index = index as usize;
+        let entry = handler.folder.borrow().entries.get(index).cloned();
+        match entry {
+            Some(entry) if entry.dir => {
+                handler.folder.borrow_mut().toggle(index);
+                show_folder(&ui, &handler.folder.borrow());
+            }
+            Some(entry) => handler.open_path(entry.path, None),
+            None => {}
+        }
+    });
+
+    let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let weak = ui.as_weak();
+    let handler = controller.clone();
+    ui.on_search_folder(move |query| {
+        use std::sync::atomic::Ordering;
+        let Some(ui) = weak.upgrade() else { return };
+        let current = generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(root) = handler.folder.borrow().root.clone() else { return };
+        if query.is_empty() {
+            HITS.with(|hits| hits.borrow_mut().clear());
+            ui.set_hits(Default::default());
+            ui.set_hits_status("".into());
+            return;
+        }
+        ui.set_hits_status("Searching…".into());
+        let generation = generation.clone();
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let cancelled = || generation.load(Ordering::Relaxed) != current;
+            let (result, more) = folder::search(&root, &query, &cancelled);
+            if cancelled() {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                if generation.load(Ordering::Relaxed) != current {
+                    return;
+                }
+                let mut rows = Vec::new();
+                let mut files = 0;
+                for (index, hit) in result.iter().enumerate() {
+                    if index == 0 || result[index - 1].path != hit.path {
+                        files += 1;
+                        let relative = hit.path.strip_prefix(&root).unwrap_or(&hit.path);
+                        rows.push(SideRow {
+                            kind: 3,
+                            depth: 0,
+                            text: relative
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                                .into(),
+                            detail: relative
+                                .parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                                .into(),
+                            path: hit.path.display().to_string().into(),
+                            index: index as i32,
+                        });
+                    }
+                    rows.push(SideRow {
+                        kind: 4,
+                        depth: 0,
+                        text: hit.preview.as_str().into(),
+                        detail: hit.line.to_string().into(),
+                        path: hit.path.display().to_string().into(),
+                        index: index as i32,
+                    });
+                }
+                let count = result.len();
+                ui.set_hits_status(
+                    match (count, more) {
+                        (0, _) => "No results".to_owned(),
+                        (_, true) => format!("First {count} results"),
+                        (1, _) => "1 result".to_owned(),
+                        _ => format!("{count} results in {files} files"),
+                    }
+                    .into(),
+                );
+                ui.set_hits(slint::ModelRc::new(slint::VecModel::from(rows)));
+                HITS.with(|hits| *hits.borrow_mut() = result);
+            });
+        });
+    });
+    let handler = controller.clone();
+    ui.on_hit_clicked(move |index| {
+        let hit = HITS.with(|hits| hits.borrow().get(index as usize).cloned());
+        if let Some(hit) = hit {
+            handler.open_path(hit.path, Some((hit.line, hit.start, hit.end)));
+        }
+    });
+}
+
+fn bind_minimap(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    ui.on_minimap_image(move |text, name, dark, first, width, height, color| {
+        let Some(ui) = weak.upgrade() else {
+            return Default::default();
+        };
+        minimap::render(minimap::Request {
+            text: &text,
+            filename: name,
+            dark,
+            first: first.max(0) as usize,
+            width,
+            height,
+            scale: ui.window().scale_factor(),
+            color,
+        })
+    });
+}
+
 fn find(ui: &AppWindow, backwards: bool, cache: &mut search::SearchCache) {
     let text = ui.get_document_text();
     let needle = ui.get_search_text();
@@ -313,7 +479,7 @@ fn bind_font_picker(ui: &AppWindow, automatic: slint::SharedString, automatic_we
             return;
         };
         let current = ui.get_font_override();
-        let mut families = font::families();
+        let mut families = font::monospace_families();
         if !current.is_empty() && !families.iter().any(|name| name == current.as_str()) {
             families.push(current.to_string());
             families.sort_by_cached_key(|name| name.to_lowercase());
@@ -493,7 +659,7 @@ fn arguments() -> Result<Option<PathBuf>, String> {
             continue;
         }
         if !positional && (arg == "--help" || arg == "-h") {
-            println!("RPad — a small Material 3 text editor\n\nUsage: rpad [FILE]\n       rpad -- [FILE]\n       sudo rpad /etc/systemd/zram-generator.conf\n\n-h, --help     Show help\n-V, --version  Show version");
+            println!("RPad — a small Material 3 text editor\n\nUsage: rpad [FILE | FOLDER]\n       rpad -- [FILE]\n       sudo rpad /etc/systemd/zram-generator.conf\n\n-h, --help     Show help\n-V, --version  Show version");
             std::process::exit(0);
         }
         if !positional && (arg == "--version" || arg == "-V") {
@@ -517,6 +683,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     scheduling::lower_priority();
     theme::prepare_sudo_display();
+    let folder = path.as_ref().filter(|path| path.is_dir()).cloned();
+    let path = path.filter(|_| folder.is_none());
     let initial = if let Some(path) = path {
         Document::open(&path).unwrap_or_else(|error| {
             eprintln!("rpad: {}: {error}", path.display());
@@ -537,6 +705,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_editor_font_weight(font.weight);
     }
     bind_font_picker(&ui, ui.get_editor_font(), ui.get_editor_font_weight());
+    keymap::bind_ui(&ui);
+    keymap::install(&ui, keymap::Keymap::default());
+    bind_minimap(&ui);
 
     let settings_path = settings::path();
     let mut saved_settings =
@@ -607,6 +778,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let controller = controller::Controller::new(&ui, state.clone());
+    bind_folder(&ui, &controller);
+    if let Some(folder) = folder {
+        controller.folder.borrow_mut().open(folder);
+        show_folder(&ui, &controller.folder.borrow());
+    }
     let handler = controller.clone();
     ui.on_action(move |action| handler.request(&action));
     let handler = controller.clone();
