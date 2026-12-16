@@ -634,10 +634,9 @@ export component AppWindow inherits Window {
                         }
                         if root.folder-query != "" && root.hits-status != "": HorizontalLayout {
                             height: 16px;
-                            // The right edge lines up with the result rows' numbers, which stop
-                            // short of the list's reserved scroll bar; less the final "l"'s
-                            // side bearing at 11px bold, so the ink ends on the same column.
-                            padding-left: folder-search.px; padding-right: folder-search.px + side-list.width - side-list.visible-width - 0.35px; spacing: 12px;
+                            // The right edge lines up with the result rows' numbers, less the
+                            // final "l"'s side bearing at 11px bold, so the ink ends on the same column.
+                            padding-left: folder-search.px; padding-right: folder-search.px - 0.35px; spacing: 12px;
                             Text {
                                 horizontal-stretch: 1;
                                 text: root.hits-status; color: Theme.muted; font-size: 11px;
@@ -645,7 +644,10 @@ export component AppWindow inherits Window {
                             }
                             if root.hits.length > 0: LinkButton { text: "Replace all"; clicked => { root.replace-all-in-folder(); } }
                         }
+                        // The rows span the search field's width; the 5px bar sits in the
+                        // 8px margin beside them, 1px from the rows and 1px from the outline.
                         side-list := ScrollView {
+                            bar-outside: true; bar-width: 5px; bar-gap: 1px;
                             thumb-color: Theme.muted.with-alpha(0.45);
                             animated: root.smooth-caret;
                             vertical-stretch: 1;

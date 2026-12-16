@@ -36,7 +36,7 @@ component ScrollBar inherits Rectangle {
         width: 100%;
         height: 100%;
         background: root.thumb-color;
-        border-radius: 4px;
+        border-radius: min(4px, min(root.width, root.height) / 2);
         opacity: 0;
         visible: handle.width > 0 && handle.height > 0;
 
@@ -52,7 +52,7 @@ component ScrollBar inherits Rectangle {
         background := Rectangle {
             width: 100%;
             height: 100%;
-            border-radius: 4px;
+            border-radius: min(4px, min(root.width, root.height) / 2);
             background: root.thumb-color;
             border-width: 0px;
         }
@@ -124,6 +124,11 @@ export component ScrollView {
     in property <ScrollBarPolicy> vertical-scrollbar-policy <=> vertical-bar.policy;
     in property <ScrollBarPolicy> horizontal-scrollbar-policy <=> horizontal-bar.policy;
     in property <bool> mouse-drag-pan-enabled <=> flickable.mouse-drag-pan-enabled;
+    // RPad: the vertical bar sits just past the right edge, in the parent's
+    // margin, so the content takes the full width. No horizontal bar.
+    in property <bool> bar-outside: false;
+    in property <length> bar-width: 8px;
+    in property <length> bar-gap: 4px;
 
     callback scrolled <=> flickable.flicked;
 
@@ -140,8 +145,8 @@ export component ScrollView {
         mouse-drag-pan-enabled: false;
         content-y <=> vertical-bar.value;
         content-x <=> horizontal-bar.value;
-        width: parent.width - vertical-bar.width - 4px;
-        height: parent.height - horizontal-bar.height - 4px;
+        width: root.bar-outside ? parent.width : parent.width - vertical-bar.width - root.bar-gap;
+        height: root.bar-outside ? parent.height : parent.height - horizontal-bar.height - 4px;
 
         @children
     }
@@ -149,8 +154,8 @@ export component ScrollView {
     vertical-bar := ScrollBar {
         thumb-color: root.thumb-color;
         animated: root.animated;
-        width: 8px;
-        x: flickable.width + flickable.x;
+        width: root.bar-width;
+        x: flickable.width + flickable.x + (root.bar-outside ? root.bar-gap : 0px);
         y: flickable.y;
         height: flickable.height;
         horizontal: false;
@@ -164,7 +169,7 @@ export component ScrollView {
     horizontal-bar := ScrollBar {
         thumb-color: root.thumb-color;
         animated: root.animated;
-        height: 8px;
+        height: root.bar-outside ? 0px : 8px;
         y: flickable.height + flickable.y;
         x: flickable.x;
         width: flickable.width;
