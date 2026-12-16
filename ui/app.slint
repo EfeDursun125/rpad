@@ -599,6 +599,8 @@ export component AppWindow inherits Window {
                     visible: self.width > 0px;
                     clip: true;
                     background: Theme.container;
+                    // Its edge with the editor; it moves with the sliding width.
+                    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.outline; }
                     VerticalLayout {
                         x: 0px; width: 248px;
                         padding: 8px; spacing: 8px;
@@ -681,6 +683,7 @@ export component AppWindow inherits Window {
                 animate height { duration: root.find-open ? Motion.enter : Motion.exit; easing: root.find-open ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
                 changed height => { root.focus-search-when-shown(); }
                 clip: true;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.outline; }
                 VerticalLayout {
                     y: 0px; height: 104px;
                     padding: 8px; spacing: 8px;
@@ -826,6 +829,7 @@ export component AppWindow inherits Window {
                             animate width { duration: root.show-minimap ? Motion.enter : Motion.exit; easing: root.show-minimap ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
                             visible: self.width > 0px;
                             clip: true;
+                            Rectangle { x: 0px; width: 1px; background: Theme.outline; }
                             private property <length> content-h: scroll.content-height;
                             private property <length> view-h: scroll.visible-height;
                             private property <length> range: max(0px, self.content-h - self.view-h);
@@ -844,6 +848,7 @@ export component AppWindow inherits Window {
                                 source: root.minimap-image(root.document-text, root.document-name, root.dark-theme, self.first, 80, self.height / 1px, Theme.text);
                             }
                             Rectangle {
+                                x: 1px; width: parent.width - 1px;
                                 y: minimap.slider-y; height: minimap.slider-h;
                                 visible: minimap.range > 0px;
                                 background: Theme.muted.with-alpha(map-touch.pressed ? 0.16 : map-touch.has-hover ? 0.12 : 0.06);
@@ -936,7 +941,13 @@ export component AppWindow inherits Window {
             background: Theme.container; border-radius: 16px;
             border-top-left-radius: root.menu-shown == 4 ? 16px : 0px;
             border-top-right-radius: root.menu-shown == 4 ? 16px : 0px;
-            border-width: 0px;
+            border-width: 1px; border-color: Theme.outline;
+            // A menu hanging from the bar has no line where it joins it.
+            Rectangle {
+                x: 1px; y: 0px; width: parent.width - 2px; height: 1px;
+                visible: root.menu-shown != 4;
+                background: Theme.container;
+            }
             // ui-polish §2 and M3: fade in and settle 4px, fade out a little faster.
             private property <float> reveal: root.menu != 0 ? 1 : 0;
             animate reveal { duration: root.menu != 0 ? Motion.quick-in : Motion.quick-out; easing: root.menu != 0 ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
@@ -997,6 +1008,7 @@ export component AppWindow inherits Window {
                 y: floor((parent.height - self.height) / 2 / 1px) * 1px + (1 - font-dialog.reveal) * 8px;
                 opacity: font-dialog.reveal;
                 background: Theme.container; border-radius: 16px;
+                border-width: 1px; border-color: Theme.outline;
                 VerticalLayout {
                     padding: 24px; spacing: 12px;
                     Text { text: "Code font"; font-size: 22px; color: Theme.text; }
@@ -1054,6 +1066,7 @@ export component AppWindow inherits Window {
             y: floor((parent.height - self.height) / 2 / 1px) * 1px + (1 - shortcut-dialog.reveal) * 8px;
             opacity: shortcut-dialog.reveal;
             background: Theme.container; border-radius: 16px;
+            border-width: 1px; border-color: Theme.outline;
             // Rows put their text 12px in, like menu rows; the 12px outer
             // padding brings that text to the card's 24px margin.
             VerticalLayout {
@@ -1131,7 +1144,7 @@ export component AppWindow inherits Window {
                 y: floor((parent.height - self.height) / 2 / 1px) * 1px + (1 - modal.reveal) * 8px;
                 background: Theme.container;
                 border-radius: 16px;
-                border-width: 0px;
+                border-width: 1px; border-color: Theme.outline;
                 dialog-rows := VerticalLayout {
                     padding: 24px; spacing: 16px;
                     Rectangle {
