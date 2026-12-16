@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-3.0-only
+%YAML 1.2
+---
+name: RPad Slint
+file_extensions: [slint]
+scope: source.rpad-slint
+# Slint names may contain dashes (font-size, in-out), so every name rule
+# takes [\w-] and checks both sides itself instead of relying on \b.
+variables:
+  name: '[A-Za-z_][\w-]*'
+  before: '(?<![\w-])'
+  after: '(?![\w-])'
+contexts:
+  main:
+    - match: '//.*$'
+      scope: comment.line.double-slash
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin
+      push: block-comment
+    - match: '"'
+      scope: punctuation.definition.string.begin
+      push: string
+    # A member after a dot: root.width, M3.on-surface, ColorScheme.dark.
+    - match: '(?<=\.){{name}}'
+      scope: variable.other.member
+    - match: '{{before}}(component|struct|enum|global)\s+({{name}})'
+      captures:
+        1: keyword
+        2: entity.name.type
+    - match: '{{before}}(callback|function)\s+({{name}})'
+      captures:
+        1: keyword
+        2: entity.name.function
+    - match: '{{before}}(?:import|from|export|inherits|property|pure|public|protected|private|in-out|in|out|if|else|for|return|animate|states|transitions|when|changed|init){{after}}'
+      scope: keyword
+    - match: '{{before}}(?:root|self|parent){{after}}'
+      scope: keyword
+    - match: '{{before}}(?:true|false){{after}}'
+      scope: constant.language
+    - match: '@{{name}}'
+      scope: support.function.macro
+    # Property bindings and struct fields: width: 4px;
+    - match: '{{before}}[a-z_][\w-]*(?=\s*:(?!=))'
+      scope: variable.other.property
+    # Element ids: touch := TouchArea { ... }
+    - match: '{{before}}[a-z_][\w-]*(?=\s*:=)'
+      scope: variable.other
+    # Calls and handlers: clicked => { ... }, max(a, b).
+    - match: '{{before}}[a-z_][\w-]*(?=\s*(?:\(|=>))'
+      scope: entity.name.function
+    - match: '{{before}}(?:int|float|bool|string|length|physical-length|duration|angle|brush|color|image|percent|relative-font-size|easing){{after}}'
+      scope: storage.type
+    - match: '{{before}}[A-Z][\w-]*'
+      scope: entity.name.type
+    - match: '{{before}}\d+(?:\.\d+)?(?:px|phx|pt|in|mm|cm|rem|ms|s|deg|grad|turn|rad|%)?(?![\w-])'
+      scope: constant.numeric
+    - match: '#[0-9a-fA-F]{3,8}(?![\w-])'
+      scope: constant.other.color
+    - match: '<=>|=>|:=|->|==|!=|<=|>=|&&|\|\|'
+      scope: keyword.operator
+  block-comment:
+    - meta_scope: comment.block
+    - match: '\*/'
+      scope: punctuation.definition.comment.end
+      pop: true
+  string:
+    - meta_scope: string.quoted.double
+    - match: '\\\{'
+      scope: constant.character.escape
+      push: interpolation
+    - match: '\\.'
+      scope: constant.character.escape
+    - match: '"'
+      scope: punctuation.definition.string.end
+      pop: true
+  # "Count: \{root.count}" holds an expression, colored as code.
+  interpolation:
+    - clear_scopes: 1
+    - match: '\}'
+      scope: constant.character.escape
+      pop: true
+    - match: '\{'
+      push: braces
+    - include: main
+  braces:
+    - match: '\}'
+      pop: true
+    - match: '\{'
+      push: braces
+    - include: main

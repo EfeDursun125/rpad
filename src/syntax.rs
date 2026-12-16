@@ -310,6 +310,7 @@ mod tests {
             ("test.glsl", "uniform sampler2D tex; vec3 color = vec3(1.0);", ["sampler2D", "vec3", "1.0"]),
             ("test.wgsl", "fn main() -> @position vec4 { let x: f32 = 1.0f; }", ["fn", "vec4", "1.0f"]),
             ("test.gdshader", "shader_type light; uniform vec3 base_color : color = vec3(1.0);", ["shader_type", "light", "vec3"]),
+            ("app.slint", "export component App inherits Window { in property <length> gap: 12px; }", ["component", "length", "12px"]),
         ] {
             for dark in [false, true] {
                 let mut cache = SyntaxCache::default();
@@ -328,6 +329,29 @@ mod tests {
                 let fresh = SyntaxCache::default().update(&changed.into(), file.into(), dark);
                 assert_eq!(incremental, fresh, "{file} dark={dark}");
             }
+        }
+    }
+
+    #[test]
+    fn slint_dashed_names_units_and_interpolation_are_colored() {
+        let text = "label := Text { font-size: 13px; color: #ff8800; text: \"n: \\{root.count} items\"; }\nfoo <=> bar.in-out-value; @children";
+        let lines: Vec<&str> = text.split('\n').collect();
+        for dark in [false, true] {
+            let spans = SyntaxCache::default().update(&text.into(), "app.slint".into(), dark);
+            let span_of = |line: usize, token: &str| {
+                let start = lines[line].find(token).unwrap();
+                spans[line]
+                    .iter()
+                    .find(|span| span.range.contains(&start))
+                    .unwrap_or_else(|| panic!("{token} has no color"))
+                    .clone()
+            };
+            // A dashed name is one token, not two names around a minus sign.
+            for (line, token) in [(0, "font-size"), (0, "13px"), (0, "#ff8800"), (1, "in-out-value"), (1, "<=>"), (1, "@children")] {
+                assert_eq!(span_of(line, token).range.len(), token.len(), "{token}");
+            }
+            // The interpolated expression is code, not string text.
+            assert_ne!(span_of(0, "root").color, span_of(0, "items").color);
         }
     }
 
@@ -393,6 +417,7 @@ mod tests {
             ("test.glsl", "#version 300 es\nprecision mediump float;\nsampler2D tex;\nvertex {\n    // compute color\n    vec3 color = texture(tex, uv);\n}"),
             ("test.wgsl", "fn main() -> @location(0) vec4 {\n    let x: f32 = 1.5f;\n    /* block */\n    return x * input.position;\n}"),
             ("test.gdshader", "shader_type light;\nrender_mode double_sided;\nuniform sampler2D tex;\nuniform vec3 base_color : color = vec3(1, 0, 0);\nfragment:\n{\n    diffuse = base_color;\n}"),
+            ("test.slint", "import { Button } from \"std-widgets.slint\";\nexport component App inherits Window {\n    // comment\n    in-out property <int> count: 42;\n}"),
         ] {
             let mut cache = SyntaxCache::default();
             let spans = cache.update(&text.into(), file.into(), true);
