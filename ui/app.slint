@@ -183,6 +183,8 @@ component Field inherits Rectangle {
             height: parent.height;
             vertical-alignment: center;
             font-size: 13px; color: Theme.text;
+            // Zero width hides the native caret and turns on the letter fades, like the editor.
+            text-cursor-width: Motion.enabled ? 0px : -1px;
             selection-background-color: Theme.accent.with-alpha(0.28);
             selection-foreground-color: Theme.text;
             accepted => { root.accepted(); }
@@ -190,7 +192,32 @@ component Field inherits Rectangle {
             cursor-position-changed(pos) => {
                 if pos.x + self.x < 0px { self.x = -pos.x; }
                 else if pos.x + self.x > parent.width - 2px { self.x = parent.width - pos.x - 2px; }
+                root.caret-x = pos.x; root.caret-y = pos.y;
+                root.blink = 1; root.blink-low = false; root.blink-rest = 1;
             }
+        }
+        // The editor's caret: 2px accent bar that glides to the new spot and blinks.
+        Rectangle {
+            x: input.x + root.caret-x; y: input.y + root.caret-y;
+            width: 2px; height: hint.font-metrics.ascent - hint.font-metrics.descent;
+            border-radius: 1px; background: Theme.accent;
+            opacity: root.blink;
+            visible: input.has-focus && input.cursor-position-byte-offset == input.anchor-position-byte-offset;
+        }
+    }
+    private property <length> caret-x;
+    private property <length> caret-y;
+    animate caret-x { duration: Motion.enabled ? 110ms : 0ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+    private property <float> blink: 1;
+    private property <bool> blink-low;
+    private property <int> blink-rest: 2;
+    animate blink { duration: Motion.enabled ? 360ms : 0ms; easing: ease-in-out; }
+    Timer {
+        interval: 600ms;
+        running: input.has-focus;
+        triggered => {
+            if root.blink-rest > 0 { root.blink-rest -= 1; root.blink = 1; }
+            else { root.blink-low = !root.blink-low; root.blink = root.blink-low ? 0.08 : 1; }
         }
     }
 }

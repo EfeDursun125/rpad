@@ -6,7 +6,7 @@ local patches are applied; original license notices and `LICENSES` are retained.
 - `items/text.rs::TextInput::visual_representation`: width zero suppresses the
   native caret, including composition, while cursor geometry/IME positioning
   retain their existing paths.
-- `items/text.rs`, `items/text_fade.rs`: native edits in the multiline editor with
+- `items/text.rs`, `items/text_fade.rs`: native edits in a TextInput (multiline or single-line) with
   a custom caret retain short-lived insertion ranges and deletion snapshots.
   The native selection disambiguates repeated characters; UTF-8 offsets follow
   subsequent edits. Programmatic text changes clear the effects, so switching

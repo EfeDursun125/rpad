@@ -1754,7 +1754,7 @@ impl TextInput {
     }
 
     fn set_text_internal(self: Pin<&Self>, text: SharedString) {
-        if !self.single_line() && self.text_cursor_width().get() == 0. && self.has_focus() && !self.is_password() {
+        if self.text_cursor_width().get() == 0. && self.has_focus() && !self.is_password() {
             let (anchor, cursor) = self.selection_anchor_and_cursor();
             self.edit_fades.borrow_mut().record(&self.text(), &text, crate::animations::current_tick().0, Some(anchor..cursor));
         } else { self.edit_fades.borrow_mut().clear(); }
