@@ -260,6 +260,8 @@ thread_local! {
     static HITS: RefCell<Vec<folder::Hit>> = RefCell::default();
     // The query those results are for, which a replace must match again.
     static HIT_QUERY: RefCell<String> = RefCell::default();
+    // The folder searched; a replace writes nowhere outside it.
+    static HIT_ROOT: RefCell<PathBuf> = RefCell::default();
     // The last folder replace: files on disk as they were, and the editor
     // text before and after when the open document was part of it.
     static LAST_REPLACE: RefCell<Option<(folder::Undo, Option<(SharedString, SharedString)>)>> =
@@ -279,6 +281,7 @@ fn open_document(ui: &AppWindow) -> Option<(PathBuf, SharedString)> {
 fn replace_in_folder(ui: &AppWindow, pick: &dyn Fn(&folder::Hit) -> bool, single: bool) {
     let hits: Vec<folder::Hit> = HITS.with(|hits| hits.borrow().iter().filter(|h| pick(h)).cloned().collect());
     let query = HIT_QUERY.with(|query| query.borrow().clone());
+    let root = HIT_ROOT.with(|root| root.borrow().clone());
     if hits.is_empty() || query.is_empty() {
         return;
     }
@@ -303,7 +306,7 @@ fn replace_in_folder(ui: &AppWindow, pick: &dyn Fn(&folder::Hit) -> bool, single
                     files += 1;
                 }
             }
-            _ => match folder::replace_in_file(&path, &query, &replacement, only) {
+            _ => match folder::replace_in_file(&root, &path, &query, &replacement, only) {
                 Ok(Some((document, before, count))) => {
                     undo.push((document, before));
                     replaced += count;
@@ -448,6 +451,7 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
                 ui.set_hits(slint::ModelRc::new(slint::VecModel::from(rows)));
                 HITS.with(|hits| *hits.borrow_mut() = result);
                 HIT_QUERY.with(|hit_query| *hit_query.borrow_mut() = query.to_string());
+                HIT_ROOT.with(|hit_root| *hit_root.borrow_mut() = root.clone());
             });
         });
     });

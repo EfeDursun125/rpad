@@ -1,6 +1,7 @@
 // The open folder: a lazily expanded file tree and a plain-text search over it.
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -138,8 +139,9 @@ pub fn search(
     if needle.is_empty() {
         return (hits, false);
     }
-    let lower = needle.to_lowercase();
+    let lower = fold(needle);
     let ignored = ignored_names(root);
+    let base = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut stack = vec![root.to_path_buf()];
     let mut files = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -148,7 +150,9 @@ pub fn search(
                 if !ignored.contains(&entry.name) && !entry.path.is_symlink() {
                     stack.push(entry.path);
                 }
-            } else {
+            } else if !entry.path.is_symlink() || inside(&base, &entry.path) {
+                // A linked file is searched only when it points into the folder,
+                // so a replace can never write to a file outside it.
                 files.push(entry.path);
             }
         }
@@ -161,10 +165,7 @@ pub fn search(
             let text = match open {
                 Some((open, text)) if is_same(&path, open) => text,
                 _ => {
-                    if fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_FILE) {
-                        continue;
-                    }
-                    let Ok(bytes) = fs::read(&path) else { continue };
+                    let Some(bytes) = read_regular(&path) else { continue };
                     if bytes[..bytes.len().min(8192)].contains(&0) {
                         continue;
                     }
@@ -173,6 +174,9 @@ pub fn search(
                 }
             };
             for (n, line) in text.split('\n').enumerate() {
+                if cancelled() {
+                    return (hits, false);
+                }
                 let line = line.strip_suffix('\r').unwrap_or(line);
                 for (start, end) in matches(line, needle, &lower) {
                     if hits.len() == MAX_HITS {
@@ -190,6 +194,33 @@ pub fn search(
         }
     }
     (hits, false)
+}
+
+/// The bytes of a regular file of at most `MAX_FILE` bytes. Devices, pipes and
+/// sockets (or links to them) are skipped: reading one can block forever or
+/// never end. The file is opened without blocking and checked again once open,
+/// so swapping in a pipe after the first check doesn't help either.
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_FILE).then_some(bytes)
+}
+
+/// Whether `path`, links resolved, lies inside the canonical folder `base`.
+pub fn inside(base: &Path, path: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|path| path.starts_with(base))
 }
 
 /// The line from its first non-blank character, or from a few characters
@@ -215,22 +246,65 @@ pub fn is_same(path: &Path, open: &Path) -> bool {
             && fs::canonicalize(path).is_ok_and(|path| path == open))
 }
 
-/// Byte ranges of the non-overlapping matches in one line, left to right.
+/// Lower case, one character at a time, so the folded text lines up with the
+/// characters it came from.
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Byte ranges of the non-overlapping matches in one line, left to right. A
+/// match starts on a character of the line; its length is the needle's length
+/// in characters. Linear in the line's length, however long the line is.
 fn matches(line: &str, needle: &str, lower: &str) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
+    if lower.is_empty() {
+        return found;
+    }
+    if line.is_ascii() && lower.is_ascii() {
+        let mut from = 0;
+        while let Some(relative) = line.as_bytes()[from..]
+            .windows(lower.len())
+            .position(|window| window.eq_ignore_ascii_case(lower.as_bytes()))
+        {
+            let start = from + relative;
+            let end = start + match_len(&line[start..], needle);
+            found.push((start, end));
+            from = end.max(start + 1);
+        }
+        return found;
+    }
+    // The line folded once. Matches come in order, so one pass over the line's
+    // characters, kept level with the folded text, maps them back.
+    let folded = fold(line);
+    let folded_len = |ch: char| ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    let mut chars = line.char_indices().peekable();
+    // Where the folding of the character `chars` is on starts.
+    let mut folded_at = 0;
     let mut from = 0;
-    while let Some(relative) = find_ignore_case(&line[from..], lower) {
-        let start = from + relative;
+    while let Some(relative) = folded[from..].find(lower) {
+        let at = from + relative;
+        while folded_at < at {
+            let Some((_, ch)) = chars.next() else { break };
+            folded_at += folded_len(ch);
+        }
+        let start = match chars.peek() {
+            Some(&(start, _)) if folded_at == at => start,
+            // Starts inside one character's folding: try the next folded character.
+            _ => {
+                from = at + folded[at..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+        };
         let end = start + match_len(&line[start..], needle);
         found.push((start, end));
-        // An empty match cannot happen (needle is never empty), but never loop.
-        from = end.max(start + 1);
-        while from < line.len() && !line.is_char_boundary(from) {
-            from += 1;
+        while let Some(&(next, ch)) = chars.peek() {
+            if next >= end.max(start + 1) {
+                break;
+            }
+            chars.next();
+            folded_at += folded_len(ch);
         }
-        if from >= line.len() {
-            break;
-        }
+        from = folded_at;
     }
     found
 }
@@ -244,7 +318,7 @@ pub fn replace_text(
     replacement: &str,
     only: Option<(usize, usize)>,
 ) -> (String, usize) {
-    let lower = needle.to_lowercase();
+    let lower = fold(needle);
     let mut out = String::with_capacity(text.len());
     let mut count = 0;
     for (n, chunk) in text.split_inclusive('\n').enumerate() {
@@ -273,12 +347,18 @@ pub type Undo = Vec<(crate::document::Document, slint::SharedString)>;
 /// encoding, BOM and line endings are kept, and the write is refused if the
 /// file changes between reading and writing.
 pub fn replace_in_file(
+    base: &Path,
     path: &Path,
     needle: &str,
     replacement: &str,
     only: Option<(usize, usize)>,
 ) -> std::io::Result<Option<(crate::document::Document, slint::SharedString, usize)>> {
     let mut document = crate::document::Document::open(path)?;
+    // The opened path has its links resolved: refuse one that left the folder
+    // since the search (a file or folder swapped for a link).
+    if !document.path.as_deref().is_some_and(|opened| opened.starts_with(base)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Outside the open folder"));
+    }
     let before = document.text.clone();
     let (text, count) = replace_text(&before, needle, replacement, only);
     if count == 0 {
@@ -301,18 +381,6 @@ pub fn undo(changes: Undo) -> (usize, usize) {
         }
     }
     (restored, skipped)
-}
-
-fn find_ignore_case(line: &str, lower: &str) -> Option<usize> {
-    if line.is_ascii() && lower.is_ascii() {
-        return line
-            .as_bytes()
-            .windows(lower.len())
-            .position(|window| window.eq_ignore_ascii_case(lower.as_bytes()));
-    }
-    line.char_indices()
-        .map(|(i, _)| i)
-        .find(|&i| line[i..].to_lowercase().starts_with(lower))
 }
 
 /// Bytes of `line` (starting at a match) that the needle covers, counted in chars.
@@ -410,19 +478,116 @@ mod tests {
         let (hits, _) = search(dir.path(), "foo", Some((&canonical, "unsaved foo")), &|| false);
         assert_eq!((hits.len(), hits[0].start), (1, 8));
 
-        let (document, before, count) = replace_in_file(&file, "foo", "bar", None).unwrap().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (document, before, count) = replace_in_file(&base, &file, "foo", "bar", None).unwrap().unwrap();
         assert_eq!(count, 3);
         let change = (document, before);
         assert_eq!(fs::read(&file).unwrap(), "\u{feff}a bar bar\r\nbar\r\n".as_bytes());
-        assert!(replace_in_file(&file, "foo", "bar", None).unwrap().is_none());
+        assert!(replace_in_file(&base, &file, "foo", "bar", None).unwrap().is_none());
         assert_eq!(undo(vec![change]), (1, 0));
         assert_eq!(fs::read(&file).unwrap(), "\u{feff}a Foo foo\r\nfoo\r\n".as_bytes());
 
         // A file edited after the replace is not overwritten by undo.
-        let (document, before, _) = replace_in_file(&file, "foo", "bar", Some((2, 0))).unwrap().unwrap();
+        let (document, before, _) = replace_in_file(&base, &file, "foo", "bar", Some((2, 0))).unwrap().unwrap();
         let change = (document, before);
         fs::write(&file, "edited").unwrap();
         assert_eq!(undo(vec![change]), (0, 1));
         assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+    }
+
+    /// Runs a search on another thread and fails instead of hanging.
+    fn search_within(root: &Path, needle: &str, seconds: u64) -> Vec<Hit> {
+        let (root, needle) = (root.to_path_buf(), needle.to_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(search(&root, &needle, None, &|| false).0);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(seconds)).expect("search hung")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_skips_devices_and_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "needle").unwrap();
+        // Endless (/dev/zero) and blocking (a pipe with no writer) entries, as links and in place.
+        std::os::unix::fs::symlink("/dev/zero", dir.path().join("zero.txt")).unwrap();
+        let pipe = std::ffi::CString::new(dir.path().join("pipe.txt").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(dir.path().join("pipe.txt"), dir.path().join("pipe-link.txt")).unwrap();
+        let hits = search_within(dir.path(), "needle", 10);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.ends_with("a.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_leaving_the_folder_are_not_searched_or_replaced() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "needle").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("real.txt"), "needle").unwrap();
+        std::os::unix::fs::symlink(&secret, dir.path().join("out.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real.txt"), dir.path().join("in.txt")).unwrap();
+        let mut found: Vec<String> = search_within(dir.path(), "needle", 10)
+            .iter()
+            .map(|hit| hit.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["in.txt", "real.txt"]);
+        // A replace refuses the link too, should one appear after the search.
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let refused = replace_in_file(&base, &dir.path().join("out.txt"), "needle", "x", None);
+        assert_eq!(refused.err().map(|error| error.kind()), Some(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "needle");
+    }
+
+    #[test]
+    fn matching_is_linear_and_agrees_with_matching_at_every_character() {
+        // The plain definition: a match starts wherever the folded rest of the line
+        // starts with the folded needle.
+        let naive = |line: &str, needle: &str| -> Vec<(usize, usize)> {
+            let lower = fold(needle);
+            let mut found = Vec::new();
+            let mut from = 0;
+            for (at, _) in line.char_indices() {
+                if at >= from && fold(&line[at..]).starts_with(&lower) {
+                    let end = at + match_len(&line[at..], needle);
+                    found.push((at, end));
+                    from = end.max(at + 1);
+                }
+            }
+            found
+        };
+        for (line, needle) in [
+            ("xx äb yy ÄB", "äb"),
+            ("İstanbul istanbul İSTANBUL", "i"),
+            ("ΣΑΣ σας", "σ"),
+            ("aaaa", "aa"),
+            ("şŞş", "ş"),
+            ("Straße STRASSE", "straße"),
+            ("ascii only", "ş"),
+        ] {
+            assert_eq!(matches(line, needle, &fold(needle)), naive(line, needle), "{line} / {needle}");
+        }
+        // A long line with a non-ASCII needle: quadratic matching took minutes here.
+        let long = "a".repeat(8 * 1024 * 1024 - 2) + "ş";
+        let started = std::time::Instant::now();
+        assert_eq!(matches(&long, "Ş", &fold("Ş")).len(), 1);
+        assert_eq!(replace_text(&long, "ş", "s", None).1, 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn search_stops_between_lines_of_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "needle\n".repeat(100)).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let (hits, more) = search(dir.path(), "needle", None, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() > 10
+        });
+        assert!(!more && !hits.is_empty() && hits.len() < 100, "{}", hits.len());
     }
 }
