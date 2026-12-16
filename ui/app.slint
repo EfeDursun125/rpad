@@ -41,7 +41,42 @@ component StatusLabel inherits Rectangle {
     }
 }
 
-global Motion { in-out property <bool> enabled: true; }
+// Material 3 motion. Durations drop to zero when "Smooth animations" is off;
+// the curves are M3's standard (state changes), emphasized decelerate (things
+// arriving) and emphasized accelerate (things leaving).
+global Motion {
+    in-out property <bool> enabled: true;
+    out property <duration> state: root.enabled ? 150ms : 0ms;
+    out property <duration> quick-in: root.enabled ? 200ms : 0ms;
+    out property <duration> quick-out: root.enabled ? 150ms : 0ms;
+    out property <duration> enter: root.enabled ? 300ms : 0ms;
+    out property <duration> exit: root.enabled ? 200ms : 0ms;
+}
+
+// M3 ripple: a circle spreads from the press point and fades once released.
+// With animations off it stays hidden and the pressed background shows the press.
+component Ripple inherits Rectangle {
+    in property <bool> pressed;
+    in property <length> at-x;
+    in property <length> at-y;
+    in property <color> tint: Theme.accent;
+    clip: true;
+    // Only while it shows: the rounded clip draws through an offscreen layer.
+    // Reading spread first keeps it current while hidden, so the next press grows from zero.
+    visible: root.spread >= 0 && Motion.enabled && (root.pressed || root.ink > 0.01);
+    private property <float> ink: root.pressed ? 1 : 0;
+    animate ink { duration: root.pressed ? 0ms : 300ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+    private property <float> spread: root.pressed || root.ink > 0.01 ? 1 : 0;
+    animate spread { duration: root.pressed ? 450ms : 0ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+    // Far enough to cover the corner farthest from the press.
+    private property <length> reach: sqrt(pow(max(root.at-x, root.width - root.at-x) / 1px, 2) + pow(max(root.at-y, root.height - root.at-y) / 1px, 2)) * 1px;
+    Rectangle {
+        private property <length> r: max(0px, root.spread * root.reach);
+        x: root.at-x - self.r; y: root.at-y - self.r; width: 2 * self.r; height: 2 * self.r;
+        border-radius: self.r;
+        background: root.tint.with-alpha(0.12 * root.ink);
+    }
+}
 
 component Action inherits Rectangle {
     in property <string> label;
@@ -73,15 +108,24 @@ component Action inherits Rectangle {
     border-radius: 8px;
     border-width: root.outlined ? 1px : 0px;
     border-color: Theme.outline;
-    background: !enabled ? transparent : filled ? Theme.accent : touch.pressed ? Theme.accent.with-alpha(0.22) : active ? Theme.accent.with-alpha(0.14) : touch.has-hover ? Theme.accent.with-alpha(0.12) : transparent;
-    animate background { duration: Motion.enabled ? 150ms : 0ms; }
+    background: !enabled ? transparent : filled ? Theme.accent : touch.pressed && !Motion.enabled ? Theme.accent.with-alpha(0.22) : active ? Theme.accent.with-alpha(0.14) : touch.has-hover || touch.pressed ? Theme.accent.with-alpha(0.12) : transparent;
+    animate background { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
     opacity: enabled ? 1 : 0.4;
+    Ripple {
+        x: 0px; y: 0px; width: parent.width; height: parent.height; border-radius: parent.border-radius;
+        pressed: touch.pressed; at-x: touch.pressed-x; at-y: touch.pressed-y;
+        tint: root.filled ? Theme.on-accent : Theme.accent;
+    }
+    // The check mark fades and grows in rather than popping (ui-polish §2).
     Text {
         x: 10px; y: 0px; width: 18px; height: parent.height;
-        text: root.checked ? "✓" : "";
+        text: "✓";
         color: Theme.accent; font-size: 13px;
         horizontal-alignment: center; vertical-alignment: center;
         visible: root.reserve-check;
+        opacity: root.checked ? 1 : 0;
+        animate opacity { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
+        transform-scale: 0.6 + 0.4 * self.opacity;
     }
     caption := Text {
         x: root.menu-row ? (root.reserve-check ? 36px : 12px) : (root.ink-r - root.ink-l) / 2;
@@ -127,7 +171,7 @@ component Field inherits Rectangle {
     max-height: 40px;
     border-width: input.has-focus ? 2px : 1px;
     border-color: input.has-focus ? Theme.accent : Theme.outline;
-    animate border-color { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+    animate border-color, border-width { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
     forward-focus: input;
     // ui-polish §4: text starts as far from the edge as the capitals sit from the top.
     out property <length> px: (40px - hint.font-metrics.cap-height) / 2;
@@ -159,15 +203,21 @@ component LinkButton inherits Rectangle {
     // Matches StatusLabel's nudge when it sits in the status bar.
     in property <length> text-y;
     out property <bool> has-hover: link-touch.has-hover;
+    // Fades in when created, for links that come with a new status message.
+    in property <bool> fade-in;
     callback clicked;
     width: label.preferred-width;
+    private property <float> shown: root.fade-in ? 0 : 1;
+    animate shown { duration: Motion.quick-in; easing: cubic-bezier(0.05, 0.7, 0.1, 1); }
+    opacity: self.shown;
+    init => { self.shown = 1; }
     label := Text {
         y: root.text-y; width: parent.width; height: parent.height;
         // Right-aligned: the preferred width is rounded up, and the text should
         // end exactly where the result numbers do.
         text: root.text; font-size: 11px; font-weight: 600; vertical-alignment: center; horizontal-alignment: right;
         color: link-touch.pressed ? Theme.accent.with-alpha(0.7) : link-touch.has-hover ? Theme.text : Theme.accent;
-        animate color { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+        animate color { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
     }
     link-touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
@@ -180,21 +230,34 @@ component SidebarItem inherits Rectangle {
     in property <length> inset;
     // Search results offer a replace button while the row is hovered.
     in property <bool> can-replace;
+    // Rows that appear under a folder as it opens fade in.
+    in property <bool> fade-in;
     callback clicked;
     callback replace;
     private property <length> indent: root.inset + root.item.depth * 12px;
     private property <bool> replace-shown: root.can-replace && (root.item.kind == 3 || root.item.kind == 4) && (touch.has-hover || replace-button.has-hover);
     height: 28px;
     border-radius: 8px;
-    background: touch.pressed ? Theme.accent.with-alpha(0.22) : root.current ? Theme.accent.with-alpha(0.14) : touch.has-hover || replace-button.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
-    animate background { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+    background: touch.pressed && !Motion.enabled ? Theme.accent.with-alpha(0.22) : root.current ? Theme.accent.with-alpha(0.14) : touch.has-hover || touch.pressed || replace-button.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
+    animate background { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
+    private property <float> shown: root.fade-in ? 0 : 1;
+    animate shown { duration: Motion.quick-in; easing: cubic-bezier(0.05, 0.7, 0.1, 1); }
+    opacity: self.shown;
+    init => { self.shown = 1; }
+    Ripple {
+        x: 0px; y: 0px; width: parent.width; height: parent.height; border-radius: parent.border-radius;
+        pressed: touch.pressed; at-x: touch.pressed-x; at-y: touch.pressed-y;
+    }
     if root.item.kind == 1 || root.item.kind == 2: Path {
         // Shifted 2px left so the collapsed chevron's ink starts where the
-        // search field's text does; the open one is centred on the same column.
+        // search field's text does. It turns a quarter about its centre as
+        // the folder opens, which lands on the same open shape as before.
         x: root.indent - 2px; y: (parent.height - 8px) / 2; width: 8px; height: 8px;
         viewbox-width: 8; viewbox-height: 8;
-        commands: root.item.kind == 2 ? "M 1 2.5 L 4 5.5 L 7 2.5" : "M 2.5 1 L 5.5 4 L 2.5 7";
+        commands: "M 2.5 1 L 5.5 4 L 2.5 7";
         stroke: Theme.muted; stroke-width: 1.25px;
+        transform-rotation: root.item.kind == 2 ? 90deg : 0deg;
+        animate transform-rotation { duration: Motion.quick-in; easing: cubic-bezier(0.2, 0, 0, 1); }
     }
     name := Text {
         x: root.item.kind == 3 ? root.inset : root.indent + 16px;
@@ -210,7 +273,7 @@ component SidebarItem inherits Rectangle {
         text: root.item.detail; color: Theme.muted; font-size: 11px;
         horizontal-alignment: right; vertical-alignment: center; overflow: elide;
         opacity: root.replace-shown ? 0 : 1;
-        animate opacity { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+        animate opacity { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
     }
     touch := TouchArea { clicked => { root.clicked(); } }
     replace-button := Rectangle {
@@ -219,7 +282,7 @@ component SidebarItem inherits Rectangle {
         width: replace-link.width;
         out property <bool> has-hover: replace-link.has-hover;
         opacity: root.replace-shown ? 1 : 0;
-        animate opacity { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+        animate opacity { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
         replace-link := LinkButton {
             height: parent.height;
             text: root.item.kind == 3 ? "Replace all" : "Replace";
@@ -396,8 +459,10 @@ export component AppWindow inherits Window {
     in-out property <string> dialog-body;
     in-out property <bool> io-busy;
     callback dialog-response(string);
+    // The dialog whose buttons the card shows; kept while it fades out.
+    private property <int> dialog-kind-shown: 1;
     changed dialog-kind => {
-        if root.dialog-kind > 0 { modal.focus(); } else { editor.focus(); }
+        if root.dialog-kind > 0 { root.dialog-kind-shown = root.dialog-kind; modal.focus(); } else { editor.focus(); }
     }
     callback action(string);
     callback edited;
@@ -429,14 +494,23 @@ export component AppWindow inherits Window {
     // while the pointer travels toward the open panel. The safe area is the
     // hull of the last pointer position and the panel's four corners; once
     // the pointer rests for 50 ms the tab under it wins.
-    private property <length> menu-x: root.menu == 1 ? file-tab.x : root.menu == 2 ? edit-tab.x : view-tab.x;
+    private property <length> menu-x: root.menu-shown == 1 ? file-tab.x : root.menu-shown == 2 ? edit-tab.x : view-tab.x;
     private property <length> menu-h;
     private property <length> hover-x;
     private property <length> hover-y;
     private property <bool> hover-known;
     private property <int> hover-tab;
     private property <bool> scrim-hover;
-    changed menu => { if root.menu == 0 { root.hover-known = false; hover-timer.running = false; } }
+    // The menu whose rows the panel shows; kept while the panel fades out.
+    private property <int> menu-shown: 1;
+    // True for one frame after the status message changes, so it fades in.
+    private property <bool> status-fresh;
+    changed menu => {
+        if root.menu == 0 { root.hover-known = false; hover-timer.running = false; }
+        else { root.menu-shown = root.menu; }
+    }
+    changed status => { root.status-fresh = true; status-timer.running = true; status-timer.restart(); }
+    changed font-dialog-open => { if root.font-dialog-open { font-dialog.focus(); } }
     pure function tab-at(x: length, y: length) -> int {
         if y < 4px || y >= 32px { return 0; }
         if x >= file-tab.x && x < file-tab.x + file-tab.width { return 1; }
@@ -468,6 +542,7 @@ export component AppWindow inherits Window {
         if safe { hover-timer.running = true; hover-timer.restart(); } else { hover-timer.running = false; root.hover-switch(); }
     }
     hover-timer := Timer { interval: 50ms; running: false; triggered => { self.running = false; root.hover-switch(); } }
+    status-timer := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.status-fresh = false; } }
 
     public function toggle-find() { if root.find-open { root.find-open = false; editor.focus(); } else { root.open-find(); } }
     public function open-find() { root.find-open = true; root.menu = 0; root.search-focus-pending = true; root.focus-search-when-shown(); }
@@ -519,7 +594,7 @@ export component AppWindow inherits Window {
                 // width so nothing reflows while it moves.
                 sidebar := Rectangle {
                     width: root.show-sidebar ? 248px : 0px;
-                    animate width { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+                    animate width { duration: root.show-sidebar ? Motion.enter : Motion.exit; easing: root.show-sidebar ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
                     changed width => { root.focus-folder-search-when-shown(); }
                     visible: self.width > 0px;
                     clip: true;
@@ -546,7 +621,7 @@ export component AppWindow inherits Window {
                             // something to replace, 8px under the search field.
                             Rectangle {
                                 height: root.folder-query != "" ? 48px : 0px;
-                                animate height { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+                                animate height { duration: root.folder-query != "" ? Motion.enter : Motion.exit; easing: root.folder-query != "" ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
                                 clip: true;
                                 replace-field := Field {
                                     y: 8px; width: parent.width; height: 40px;
@@ -579,7 +654,7 @@ export component AppWindow inherits Window {
                                 if root.folder-query == "": VerticalLayout {
                                     spacing: 0px;
                                     for row in root.tree: SidebarItem {
-                                        item: row; inset: folder-search.px;
+                                        item: row; inset: folder-search.px; fade-in: true;
                                         current: row.path == root.document-path;
                                         clicked => { root.tree-clicked(row.index); }
                                     }
@@ -603,7 +678,7 @@ export component AppWindow inherits Window {
             find-bar := Rectangle {
                 visible: root.find-open || self.height > 0px;
                 height: root.find-open ? 104px : 0px; background: Theme.container;
-                animate height { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+                animate height { duration: root.find-open ? Motion.enter : Motion.exit; easing: root.find-open ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
                 changed height => { root.focus-search-when-shown(); }
                 clip: true;
                 VerticalLayout {
@@ -748,7 +823,7 @@ export component AppWindow inherits Window {
                         // VS Code style overview: 2px per line, 1px per column.
                         minimap := Rectangle {
                             width: root.show-minimap ? 96px : 0px;
-                            animate width { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+                            animate width { duration: root.show-minimap ? Motion.enter : Motion.exit; easing: root.show-minimap ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
                             visible: self.width > 0px;
                             clip: true;
                             private property <length> content-h: scroll.content-height;
@@ -772,7 +847,7 @@ export component AppWindow inherits Window {
                                 y: minimap.slider-y; height: minimap.slider-h;
                                 visible: minimap.range > 0px;
                                 background: Theme.muted.with-alpha(map-touch.pressed ? 0.16 : map-touch.has-hover ? 0.12 : 0.06);
-                                animate background { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+                                animate background { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
                             }
                             map-touch := TouchArea {
                                 private property <length> grab-y;
@@ -811,10 +886,15 @@ export component AppWindow inherits Window {
                     spacing: 18px;
                     HorizontalLayout {
                         horizontal-stretch: 1; spacing: 12px;
-                        ready-label := StatusLabel { text: root.status; horizontal-stretch: 0; }
+                        // A new message fades in rather than swapping in place.
+                        ready-label := StatusLabel {
+                            text: root.status; horizontal-stretch: 0;
+                            opacity: root.status-fresh ? 0 : 1;
+                            animate opacity { duration: root.status-fresh ? 0ms : Motion.quick-in; easing: cubic-bezier(0.05, 0.7, 0.1, 1); }
+                        }
                         // Offered while the bar still reports the folder replace it undoes.
                         if root.can-undo-replace && root.status == root.replace-status: LinkButton {
-                            text: "Undo"; text-y: -1.5px;
+                            text: "Undo"; text-y: -1.5px; fade-in: true;
                             clicked => { root.undo-folder-replace(); }
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -839,67 +919,83 @@ export component AppWindow inherits Window {
                 }
             }
         }
-        if root.menu != 0: Rectangle {
-            x: root.menu == 4 ? max(0px, min(root.context-x, root.width - self.width - 4px)) : root.menu-x;
-            y: (root.menu == 4 ? max(0px, min(root.context-y, root.height - self.height - 4px)) : 36px) - (1 - self.reveal) * 4px;
+        // Drawn while open and while it fades out, so closing animates too.
+        menu-panel := Rectangle {
+            x: root.menu-shown == 4 ? max(0px, min(root.context-x, root.width - self.width - 4px)) : root.menu-x;
+            y: (root.menu-shown == 4 ? max(0px, min(root.context-y, root.height - self.height - 4px)) : 36px) - (1 - self.reveal) * 4px;
             width: 260px;
             height: menu-rows.preferred-height;
+            // Moving to a neighbouring menu slides the panel there. Its height
+            // changes at once: animating it would need a rounded clip, which
+            // renders every row through an offscreen layer each frame.
+            animate x { duration: self.reveal > 0.5 ? Motion.quick-in : 0ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+            visible: self.reveal > 0;
             // ui-polish §1: radius 16 with 8 padding keeps the 8px rows concentric.
             // A menu hanging from the bar shares its colour, so its top corners
             // stay square and it reads as one surface (no notches at the join).
             background: Theme.container; border-radius: 16px;
-            border-top-left-radius: root.menu == 4 ? 16px : 0px;
-            border-top-right-radius: root.menu == 4 ? 16px : 0px;
+            border-top-left-radius: root.menu-shown == 4 ? 16px : 0px;
+            border-top-right-radius: root.menu-shown == 4 ? 16px : 0px;
             border-width: 0px;
-            // ui-polish §2: fade in and settle 4px instead of popping.
-            private property <float> reveal: 0;
-            animate reveal { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+            // ui-polish §2 and M3: fade in and settle 4px, fade out a little faster.
+            private property <float> reveal: root.menu != 0 ? 1 : 0;
+            animate reveal { duration: root.menu != 0 ? Motion.quick-in : Motion.quick-out; easing: root.menu != 0 ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
             opacity: self.reveal;
-            init => { self.reveal = 1; root.menu-h = self.height; }
+            init => { root.menu-h = self.height; }
             changed height => { root.menu-h = self.height; }
             menu-rows := VerticalLayout {
                 padding: 8px; spacing: 2px;
-                if root.menu == 1: MenuAction { label: "New"; shortcut: root.keys-for("new", root.shortcut-revision); clicked => { root.action("new"); } }
-                if root.menu == 1: MenuAction { label: "Open…"; shortcut: root.keys-for("open", root.shortcut-revision); clicked => { root.action("open"); } }
-                if root.menu == 1: MenuAction { label: "Open folder…"; shortcut: root.keys-for("open-folder", root.shortcut-revision); clicked => { root.action("open-folder"); } }
-                if root.menu == 1 && root.folder-name != "": MenuAction { label: "Close folder"; clicked => { root.action("close-folder"); } }
-                if root.menu == 1: MenuAction { label: "Save"; shortcut: root.keys-for("save", root.shortcut-revision); clicked => { root.action("save"); } }
-                if root.menu == 1: MenuAction { label: "Save as…"; shortcut: root.keys-for("save-as", root.shortcut-revision); clicked => { root.action("save-as"); } }
-                if root.menu == 1: MenuAction { label: "Quit"; shortcut: root.keys-for("quit", root.shortcut-revision); clicked => { root.action("quit"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Undo"; shortcut: root.keys-for("undo", root.shortcut-revision); clicked => { root.edit-command("undo"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Redo"; shortcut: root.keys-for("redo", root.shortcut-revision); clicked => { root.edit-command("redo"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Cut"; enabled: root.cursor-offset != root.anchor-offset; shortcut: "Ctrl + X"; clicked => { root.edit-command("cut"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Copy"; enabled: root.cursor-offset != root.anchor-offset; shortcut: "Ctrl + C"; clicked => { root.edit-command("copy"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Paste"; shortcut: "Ctrl + V"; clicked => { root.edit-command("paste"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Select all"; shortcut: "Ctrl + A"; clicked => { root.edit-command("select-all"); } }
-                if root.menu == 2 || root.menu == 4: MenuAction { label: "Find / replace"; shortcut: root.keys-for("find", root.shortcut-revision); clicked => { root.open-find(); } }
-                if root.menu == 2: MenuAction { label: "Search in folder"; enabled: root.folder-name != ""; shortcut: root.keys-for("search-folder", root.shortcut-revision); clicked => { root.open-folder-search(); } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Word wrap"; checked: root.wrap-lines; shortcut: root.keys-for("wrap", root.shortcut-revision); clicked => { root.wrap-lines = !root.wrap-lines; } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Line numbers"; checked: root.show-lines; clicked => { root.show-lines = !root.show-lines; } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Minimap"; checked: root.show-minimap; shortcut: root.keys-for("minimap", root.shortcut-revision); clicked => { root.show-minimap = !root.show-minimap; } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Sidebar"; enabled: root.folder-name != ""; checked: root.show-sidebar; shortcut: root.keys-for("sidebar", root.shortcut-revision); clicked => { root.run-command("sidebar"); } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Smooth animations"; checked: root.smooth-caret; clicked => { root.smooth-caret = !root.smooth-caret; } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Larger text"; shortcut: root.keys-for("larger", root.shortcut-revision); clicked => { root.font-pixels = min(36, root.font-pixels + 1); } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Smaller text"; shortcut: root.keys-for("smaller", root.shortcut-revision); clicked => { root.font-pixels = max(10, root.font-pixels - 1); } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Code font…"; clicked => { root.menu = 0; root.font-menu-requested(); } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "Keyboard shortcuts…"; clicked => { root.shortcuts-open = true; } }
-                if root.menu == 3: MenuAction { reserve-check: true; label: "About RPad"; clicked => { root.action("about"); } }
+                if root.menu-shown == 1: MenuAction { label: "New"; shortcut: root.keys-for("new", root.shortcut-revision); clicked => { root.action("new"); } }
+                if root.menu-shown == 1: MenuAction { label: "Open…"; shortcut: root.keys-for("open", root.shortcut-revision); clicked => { root.action("open"); } }
+                if root.menu-shown == 1: MenuAction { label: "Open folder…"; shortcut: root.keys-for("open-folder", root.shortcut-revision); clicked => { root.action("open-folder"); } }
+                if root.menu-shown == 1 && root.folder-name != "": MenuAction { label: "Close folder"; clicked => { root.action("close-folder"); } }
+                if root.menu-shown == 1: MenuAction { label: "Save"; shortcut: root.keys-for("save", root.shortcut-revision); clicked => { root.action("save"); } }
+                if root.menu-shown == 1: MenuAction { label: "Save as…"; shortcut: root.keys-for("save-as", root.shortcut-revision); clicked => { root.action("save-as"); } }
+                if root.menu-shown == 1: MenuAction { label: "Quit"; shortcut: root.keys-for("quit", root.shortcut-revision); clicked => { root.action("quit"); } }
+                if root.menu-shown == 2 || root.menu-shown == 4: MenuAction { label: "Undo"; shortcut: root.keys-for("undo", root.shortcut-revision); clicked => { root.edit-command("undo"); } }
+                if root.menu-shown == 2 || root.menu-shown == 4: MenuAction { label: "Redo"; shortcut: root.keys-for("redo", root.shortcut-revision); clicked => { root.edit-command("redo"); } }
+                if root.menu-shown == 2 || root.menu-shown == 4: MenuAction { label: "Cut"; enabled: root.cursor-offset != root.anchor-offset; shortcut: "Ctrl + X"; clicked => { root.edit-command("cut"); } }
+                if root.menu-shown == 2 || root.menu-shown == 4: MenuAction { label: "Copy"; enabled: root.cursor-offset != root.anchor-offset; shortcut: "Ctrl + C"; clicked => { root.edit-command("copy"); } }
+                if root.menu-shown == 2 || root.menu-shown == 4: MenuAction { label: "Paste"; shortcut: "Ctrl + V"; clicked => { root.edit-command("paste"); } }
+                if root.menu-shown == 2 || root.menu-shown == 4: MenuAction { label: "Select all"; shortcut: "Ctrl + A"; clicked => { root.edit-command("select-all"); } }
+                if root.menu-shown == 2 || root.menu-shown == 4: MenuAction { label: "Find / replace"; shortcut: root.keys-for("find", root.shortcut-revision); clicked => { root.open-find(); } }
+                if root.menu-shown == 2: MenuAction { label: "Search in folder"; enabled: root.folder-name != ""; shortcut: root.keys-for("search-folder", root.shortcut-revision); clicked => { root.open-folder-search(); } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Word wrap"; checked: root.wrap-lines; shortcut: root.keys-for("wrap", root.shortcut-revision); clicked => { root.wrap-lines = !root.wrap-lines; } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Line numbers"; checked: root.show-lines; clicked => { root.show-lines = !root.show-lines; } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Minimap"; checked: root.show-minimap; shortcut: root.keys-for("minimap", root.shortcut-revision); clicked => { root.show-minimap = !root.show-minimap; } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Sidebar"; enabled: root.folder-name != ""; checked: root.show-sidebar; shortcut: root.keys-for("sidebar", root.shortcut-revision); clicked => { root.run-command("sidebar"); } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Smooth animations"; checked: root.smooth-caret; clicked => { root.smooth-caret = !root.smooth-caret; } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Larger text"; shortcut: root.keys-for("larger", root.shortcut-revision); clicked => { root.font-pixels = min(36, root.font-pixels + 1); } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Smaller text"; shortcut: root.keys-for("smaller", root.shortcut-revision); clicked => { root.font-pixels = max(10, root.font-pixels - 1); } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Code font…"; clicked => { root.menu = 0; root.font-menu-requested(); } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "Keyboard shortcuts…"; clicked => { root.shortcuts-open = true; } }
+                if root.menu-shown == 3: MenuAction { reserve-check: true; label: "About RPad"; clicked => { root.action("about"); } }
             }
+            // A closing menu takes no clicks.
+            if root.menu == 0: TouchArea {}
         }
     }
-    if root.font-dialog-open: FocusScope {
+    font-dialog := FocusScope {
+        visible: root.font-dialog-open || self.reveal > 0;
+        // ui-polish §2 and M3: the scrim fades and the card settles 8px, both ways.
+        private property <float> reveal: root.font-dialog-open ? 1 : 0;
+        animate reveal { duration: root.font-dialog-open ? Motion.enter : Motion.exit; easing: root.font-dialog-open ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
         key-pressed(event) => {
             if event.text == Key.Escape { root.font-dialog-open = false; editor.focus(); return accept; }
             return reject;
         }
         Rectangle {
             background: #0008;
+            opacity: font-dialog.reveal;
             TouchArea {}
+        }
+        Rectangle {
             Rectangle {
                 width: min(parent.width - 32px, 460px);
                 height: 300px;
                 x: floor((parent.width - self.width) / 2 / 1px) * 1px;
-                y: floor((parent.height - self.height) / 2 / 1px) * 1px;
+                y: floor((parent.height - self.height) / 2 / 1px) * 1px + (1 - font-dialog.reveal) * 8px;
+                opacity: font-dialog.reveal;
                 background: Theme.container; border-radius: 16px;
                 VerticalLayout {
                     padding: 24px; spacing: 12px;
@@ -929,9 +1025,9 @@ export component AppWindow inherits Window {
         }
     }
     shortcut-dialog := FocusScope {
-        visible: root.shortcuts-open;
+        visible: root.shortcuts-open || self.reveal > 0;
         private property <float> reveal: root.shortcuts-open ? 1 : 0;
-        animate reveal { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+        animate reveal { duration: root.shortcuts-open ? Motion.enter : Motion.exit; easing: root.shortcuts-open ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
         key-pressed(event) => {
             if root.recording != "" {
                 if event.text == Key.Escape { root.recording = ""; return accept; }
@@ -978,7 +1074,11 @@ export component AppWindow inherits Window {
                         for row in root.shortcuts: Rectangle {
                             height: 36px; border-radius: 8px;
                             background: root.recording == row.id ? Theme.accent.with-alpha(0.14) : row-touch.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
-                            animate background { duration: Motion.enabled ? 150ms : 0ms; easing: ease-out; }
+                            animate background { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
+                            Ripple {
+                                x: 0px; y: 0px; width: parent.width; height: parent.height; border-radius: parent.border-radius;
+                                pressed: row-touch.pressed; at-x: row-touch.pressed-x; at-y: row-touch.pressed-y;
+                            }
                             Text { x: 12px; height: parent.height; text: row.label; color: Theme.text; font-size: 13px; vertical-alignment: center; }
                             Text {
                                 x: parent.width - self.width - 12px; width: self.preferred-width; height: parent.height;
@@ -999,16 +1099,20 @@ export component AppWindow inherits Window {
             }
         }
     }
-    if root.io-busy: Rectangle {
+    Rectangle {
+        visible: root.io-busy || self.opacity > 0;
+        opacity: root.io-busy ? 1 : 0;
+        animate opacity { duration: root.io-busy ? Motion.enter : Motion.exit; easing: root.io-busy ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
         background: Theme.surface.with-alpha(0.55);
-        TouchArea {}
+        TouchArea { enabled: root.io-busy; }
         Text { text: "Waiting for file operation…"; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
     }
     modal := FocusScope {
-        visible: root.dialog-kind > 0;
-        // ui-polish §2: the scrim fades in and the card settles 8px.
+        visible: root.dialog-kind > 0 || self.reveal > 0;
+        // ui-polish §2: the scrim fades in and the card settles 8px; closing
+        // runs it back, with the buttons of the dialog that was open.
         private property <float> reveal: root.dialog-kind > 0 ? 1 : 0;
-        animate reveal { duration: Motion.enabled ? 180ms : 0ms; easing: ease-out; }
+        animate reveal { duration: root.dialog-kind > 0 ? Motion.enter : Motion.exit; easing: root.dialog-kind > 0 ? cubic-bezier(0.05, 0.7, 0.1, 1) : cubic-bezier(0.3, 0, 0.8, 0.15); }
         key-pressed(event) => {
             if event.text == Key.Escape { root.dialog-response("cancel"); }
             if event.text == Key.Return { root.dialog-response(root.dialog-kind == 1 ? "save" : "close"); }
@@ -1046,9 +1150,9 @@ export component AppWindow inherits Window {
                     Text { text: root.dialog-body; color: Theme.muted; font-size: 14px; wrap: word-wrap; vertical-alignment: top; vertical-stretch: 1; }
                     HorizontalLayout {
                         spacing: 8px; alignment: end;
-                        if root.dialog-kind == 1: Action { min-width: 96px; label: "Cancel"; clicked => { root.dialog-response("cancel"); } }
-                        if root.dialog-kind == 1: Action { min-width: 96px; label: "Discard"; clicked => { root.dialog-response("discard"); } }
-                        Action { min-width: 96px; label: root.dialog-kind == 1 ? "Save" : "Close"; filled: true; clicked => { root.dialog-response(root.dialog-kind == 1 ? "save" : "close"); } }
+                        if root.dialog-kind-shown == 1: Action { min-width: 96px; label: "Cancel"; clicked => { root.dialog-response("cancel"); } }
+                        if root.dialog-kind-shown == 1: Action { min-width: 96px; label: "Discard"; clicked => { root.dialog-response("discard"); } }
+                        Action { min-width: 96px; label: root.dialog-kind-shown == 1 ? "Save" : "Close"; filled: true; clicked => { root.dialog-response(root.dialog-kind == 1 ? "save" : "close"); } }
                     }
                 }
             }

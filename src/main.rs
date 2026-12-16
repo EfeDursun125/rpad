@@ -170,7 +170,35 @@ pub fn show_folder(ui: &AppWindow, tree: &folder::Tree) {
             index: index as i32,
         })
         .collect();
-    ui.set_tree(slint::ModelRc::new(slint::VecModel::from(rows)));
+    let model = ui.get_tree();
+    match model.as_any().downcast_ref::<slint::VecModel<SideRow>>() {
+        Some(model) => sync_rows(model, rows),
+        None => ui.set_tree(slint::ModelRc::new(slint::VecModel::from(rows))),
+    }
+}
+
+/// Updates the sidebar rows in place: a folder that opens or closes keeps its
+/// row, so its chevron can turn, and only the rows under it come or go.
+fn sync_rows(model: &slint::VecModel<SideRow>, rows: Vec<SideRow>) {
+    let old: Vec<SideRow> = model.iter().collect();
+    let head = old.iter().zip(&rows).take_while(|(a, b)| a.path == b.path).count();
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(rows[head..].iter().rev())
+        .take_while(|(a, b)| a.path == b.path)
+        .count();
+    for _ in head..old.len() - tail {
+        model.remove(head);
+    }
+    for (offset, row) in rows[head..rows.len() - tail].iter().enumerate() {
+        model.insert(head + offset, row.clone());
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if model.row_data(index).as_ref() != Some(&row) {
+            model.set_row_data(index, row);
+        }
+    }
 }
 
 thread_local! {
