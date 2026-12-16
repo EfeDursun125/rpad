@@ -145,7 +145,8 @@ pub fn show_folder(ui: &AppWindow, tree: &folder::Tree) {
                 .map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
-    if ui.get_folder_name() != name.as_str() {
+    let new_folder = ui.get_folder_name() != name.as_str();
+    if new_folder {
         ui.set_folder_query("".into());
         ui.set_hits(Default::default());
         ui.set_hits_status("".into());
@@ -168,40 +169,93 @@ pub fn show_folder(ui: &AppWindow, tree: &folder::Tree) {
             detail: "".into(),
             path: entry.path.display().to_string().into(),
             index: index as i32,
+            leaving: false,
         })
         .collect();
     let model = ui.get_tree();
     match model.as_any().downcast_ref::<slint::VecModel<SideRow>>() {
-        Some(model) => sync_rows(model, rows),
-        None => ui.set_tree(slint::ModelRc::new(slint::VecModel::from(rows))),
+        Some(model) if !new_folder => sync_rows(ui, model, rows),
+        _ => ui.set_tree(slint::ModelRc::new(slint::VecModel::from(rows))),
     }
 }
 
 /// Updates the sidebar rows in place: a folder that opens or closes keeps its
-/// row, so its chevron can turn, and only the rows under it come or go.
-fn sync_rows(model: &slint::VecModel<SideRow>, rows: Vec<SideRow>) {
-    let old: Vec<SideRow> = model.iter().collect();
-    let head = old.iter().zip(&rows).take_while(|(a, b)| a.path == b.path).count();
-    let tail = old[head..]
-        .iter()
-        .rev()
-        .zip(rows[head..].iter().rev())
-        .take_while(|(a, b)| a.path == b.path)
-        .count();
-    for _ in head..old.len() - tail {
-        model.remove(head);
-    }
-    for (offset, row) in rows[head..rows.len() - tail].iter().enumerate() {
-        model.insert(head + offset, row.clone());
-    }
-    for (index, row) in rows.into_iter().enumerate() {
-        if model.row_data(index).as_ref() != Some(&row) {
-            model.set_row_data(index, row);
+/// row, so its chevron can turn, and only the rows under it come or go. With
+/// smooth animations on, rows that go are marked as leaving, shrink away in
+/// the UI, and are removed once that has finished.
+fn sync_rows(ui: &AppWindow, model: &slint::VecModel<SideRow>, rows: Vec<SideRow>) {
+    let animate = ui.get_smooth_caret();
+    let wanted: std::collections::HashSet<SharedString> =
+        rows.iter().map(|row| row.path.clone()).collect();
+    let mut i = 0;
+    let go = |model: &slint::VecModel<SideRow>, i: &mut usize, old: SideRow| {
+        if !animate {
+            model.remove(*i);
+            return;
         }
+        if !old.leaving {
+            model.set_row_data(*i, SideRow { leaving: true, ..old });
+        }
+        *i += 1;
+    };
+    for row in rows {
+        loop {
+            match model.row_data(i) {
+                Some(old) if old.path == row.path => {
+                    if old != row {
+                        model.set_row_data(i, row);
+                    }
+                    i += 1;
+                    break;
+                }
+                Some(old) if !wanted.contains(&old.path) => go(model, &mut i, old),
+                _ => {
+                    model.insert(i, row);
+                    i += 1;
+                    break;
+                }
+            }
+        }
+    }
+    while let Some(old) = model.row_data(i) {
+        go(model, &mut i, old);
+    }
+    if model.iter().any(|row| row.leaving) {
+        // Restarting covers rows that began leaving earlier, which are gone
+        // from view by now; the exit motion takes 200 ms.
+        let weak = ui.as_weak();
+        LEAVE_TIMER.with(|timer| {
+            timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(260), move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let model = ui.get_tree();
+                if let Some(model) = model.as_any().downcast_ref::<slint::VecModel<SideRow>>() {
+                    for i in (0..model.row_count()).rev() {
+                        if model.row_data(i).is_some_and(|row| row.leaving) {
+                            model.remove(i);
+                        }
+                    }
+                }
+            });
+        });
     }
 }
 
+/// Covers the window with a picture of itself in the current colours, which
+/// the UI fades out once the new colours are in, and lets the picture go after.
+fn cross_fade_theme(ui: &AppWindow) {
+    let Ok(shot) = ui.window().take_snapshot() else { return };
+    ui.set_theme_veil(slint::Image::from_rgba8(shot));
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(400), move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_theme_veil(slint::Image::default());
+        }
+    });
+}
+
 thread_local! {
+    // Removes sidebar rows once they have shrunk away.
+    static LEAVE_TIMER: slint::Timer = slint::Timer::default();
     // The current folder search results; rows in the sidebar index into them.
     static HITS: RefCell<Vec<folder::Hit>> = RefCell::default();
     // The query those results are for, which a replace must match again.
@@ -368,6 +422,7 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
                                 .into(),
                             path: hit.path.display().to_string().into(),
                             index: index as i32,
+                            leaving: false,
                         });
                     }
                     rows.push(SideRow {
@@ -377,6 +432,7 @@ fn bind_folder(ui: &AppWindow, controller: &Rc<controller::Controller>) {
                         detail: hit.line.to_string().into(),
                         path: hit.path.display().to_string().into(),
                         index: index as i32,
+                        leaving: false,
                     });
                 }
                 let count = result.len();
@@ -898,10 +954,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             let colors = reader.read();
             if previous.as_ref() != Some(&colors) {
+                let first = previous.is_none();
                 previous = Some(colors.clone());
                 let weak = weak.clone();
                 if slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() {
+                        if !first && ui.get_smooth_caret() && ui.window().is_visible() {
+                            cross_fade_theme(&ui);
+                        }
                         theme::apply(&ui, &colors);
                     }
                 })
@@ -1631,6 +1691,37 @@ mod editor_tests {
             input.as_ref().visual_representation().cursor_position,
             Some(0)
         );
+    }
+
+    #[test]
+    fn closing_folder_rows_leave_before_they_are_removed() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        let row = |path: &str| SideRow { path: path.into(), ..Default::default() };
+        let paths = |model: &slint::VecModel<SideRow>| -> Vec<(String, bool)> {
+            model.iter().map(|r| (r.path.to_string(), r.leaving)).collect()
+        };
+        let model = Rc::new(slint::VecModel::from(vec![row("a"), row("a/1"), row("a/2"), row("b")]));
+        ui.set_tree(model.clone().into());
+
+        // Closing "a" keeps its row and marks its children, which go once the timer fires.
+        sync_rows(&ui, &model, vec![row("a"), row("b")]);
+        let leaving = |p: &str, l: bool| (p.to_owned(), l);
+        assert_eq!(
+            paths(&model),
+            [leaving("a", false), leaving("a/1", true), leaving("a/2", true), leaving("b", false)]
+        );
+        // Opening it again before then brings the same rows back.
+        sync_rows(&ui, &model, vec![row("a"), row("a/1"), row("a/2"), row("b")]);
+        assert!(model.iter().all(|r| !r.leaving));
+        sync_rows(&ui, &model, vec![row("a"), row("b"), row("b/1")]);
+        advance(300);
+        assert_eq!(paths(&model), [leaving("a", false), leaving("b", false), leaving("b/1", false)]);
+
+        // Without smooth animations rows go at once.
+        ui.set_smooth_caret(false);
+        sync_rows(&ui, &model, vec![row("b")]);
+        assert_eq!(paths(&model), [leaving("b", false)]);
     }
 
     #[test]

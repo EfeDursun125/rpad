@@ -6,7 +6,7 @@ export struct LineRow { content: string, shown: bool, animate-on-create: bool }
 export struct VisibleLine { number: int, y-position: float }
 export struct ShortcutRow { id: string, label: string, keys: string }
 // kind: 0 file, 1 folder, 2 open folder, 3 result file, 4 result line.
-export struct SideRow { kind: int, depth: int, text: string, detail: string, path: string, index: int }
+export struct SideRow { kind: int, depth: int, text: string, detail: string, path: string, index: int, leaving: bool }
 
 export global Theme {
     in-out property <color> surface: #191211;
@@ -230,64 +230,74 @@ component SidebarItem inherits Rectangle {
     in property <length> inset;
     // Search results offer a replace button while the row is hovered.
     in property <bool> can-replace;
-    // Rows that appear under a folder as it opens fade in.
+    // Rows that appear under a folder as it opens grow in.
     in property <bool> fade-in;
     callback clicked;
     callback replace;
     private property <length> indent: root.inset + root.item.depth * 12px;
     private property <bool> replace-shown: root.can-replace && (root.item.kind == 3 || root.item.kind == 4) && (touch.has-hover || replace-button.has-hover);
-    height: 28px;
-    border-radius: 8px;
-    background: touch.pressed && !Motion.enabled ? Theme.accent.with-alpha(0.22) : root.current ? Theme.accent.with-alpha(0.14) : touch.has-hover || touch.pressed || replace-button.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
-    animate background { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
+    // Rows under a folder grow in as it opens and shrink away as it closes, so
+    // the rows below slide rather than jump. The rectangular clip (no radius)
+    // holds the row's content while it is shorter than 28px.
     private property <float> shown: root.fade-in ? 0 : 1;
-    animate shown { duration: Motion.quick-in; easing: cubic-bezier(0.05, 0.7, 0.1, 1); }
-    opacity: self.shown;
+    animate shown { duration: Motion.enter; easing: cubic-bezier(0.05, 0.7, 0.1, 1); }
     init => { self.shown = 1; }
-    Ripple {
-        x: 0px; y: 0px; width: parent.width; height: parent.height; border-radius: parent.border-radius;
-        pressed: touch.pressed; at-x: touch.pressed-x; at-y: touch.pressed-y;
-    }
-    if root.item.kind == 1 || root.item.kind == 2: Path {
-        // Shifted 2px left so the collapsed chevron's ink starts where the
-        // search field's text does. It turns a quarter about its centre as
-        // the folder opens, which lands on the same open shape as before.
-        x: root.indent - 2px; y: (parent.height - 8px) / 2; width: 8px; height: 8px;
-        viewbox-width: 8; viewbox-height: 8;
-        commands: "M 2.5 1 L 5.5 4 L 2.5 7";
-        stroke: Theme.muted; stroke-width: 1.25px;
-        transform-rotation: root.item.kind == 2 ? 90deg : 0deg;
-        animate transform-rotation { duration: Motion.quick-in; easing: cubic-bezier(0.2, 0, 0, 1); }
-    }
-    name := Text {
-        x: root.item.kind == 3 ? root.inset : root.indent + 16px;
-        width: parent.width - self.x - root.inset - (root.replace-shown ? replace-button.width + 8px : detail.text == "" ? 0px : detail.width + 8px);
-        height: parent.height;
-        text: root.item.text;
-        color: root.item.kind == 4 ? Theme.muted : root.current ? Theme.accent : Theme.text;
-        font-size: 13px; vertical-alignment: center; overflow: elide;
-    }
-    detail := Text {
-        x: parent.width - self.width - root.inset; width: min(self.preferred-width, parent.width / 2);
-        height: parent.height;
-        text: root.item.detail; color: Theme.muted; font-size: 11px;
-        horizontal-alignment: right; vertical-alignment: center; overflow: elide;
-        opacity: root.replace-shown ? 0 : 1;
-        animate opacity { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
-    }
-    touch := TouchArea { clicked => { root.clicked(); } }
-    replace-button := Rectangle {
-        // The file row replaces every result in that file, a line row just its own.
-        x: parent.width - self.width - root.inset; height: parent.height;
-        width: replace-link.width;
-        out property <bool> has-hover: replace-link.has-hover;
-        opacity: root.replace-shown ? 1 : 0;
-        animate opacity { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
-        replace-link := LinkButton {
+    private property <float> present: root.item.leaving ? 0 : 1;
+    animate present { duration: root.item.leaving ? Motion.exit : 0ms; easing: cubic-bezier(0.3, 0, 0.8, 0.15); }
+    private property <float> grow: self.shown * self.present;
+    height: 28px * self.grow;
+    clip: self.grow < 1;
+    opacity: self.grow;
+    body := Rectangle {
+        y: 0px; height: 28px;
+        border-radius: 8px;
+        background: touch.pressed && !Motion.enabled ? Theme.accent.with-alpha(0.22) : root.current ? Theme.accent.with-alpha(0.14) : touch.has-hover || touch.pressed || replace-button.has-hover ? Theme.accent.with-alpha(0.08) : transparent;
+        animate background { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
+        Ripple {
+            x: 0px; y: 0px; width: parent.width; height: parent.height; border-radius: parent.border-radius;
+            pressed: touch.pressed; at-x: touch.pressed-x; at-y: touch.pressed-y;
+        }
+        if root.item.kind == 1 || root.item.kind == 2: Path {
+            // Shifted 2px left so the collapsed chevron's ink starts where the
+            // search field's text does. It turns a quarter about its centre as
+            // the folder opens, which lands on the same open shape as before.
+            x: root.indent - 2px; y: (parent.height - 8px) / 2; width: 8px; height: 8px;
+            viewbox-width: 8; viewbox-height: 8;
+            commands: "M 2.5 1 L 5.5 4 L 2.5 7";
+            stroke: Theme.muted; stroke-width: 1.25px;
+            transform-rotation: root.item.kind == 2 ? 90deg : 0deg;
+            animate transform-rotation { duration: Motion.quick-in; easing: cubic-bezier(0.2, 0, 0, 1); }
+        }
+        name := Text {
+            x: root.item.kind == 3 ? root.inset : root.indent + 16px;
+            width: parent.width - self.x - root.inset - (root.replace-shown ? replace-button.width + 8px : detail.text == "" ? 0px : detail.width + 8px);
             height: parent.height;
-            text: root.item.kind == 3 ? "Replace all" : "Replace";
-            enabled: root.can-replace;
-            clicked => { root.replace(); }
+            text: root.item.text;
+            color: root.item.kind == 4 ? Theme.muted : root.current ? Theme.accent : Theme.text;
+            font-size: 13px; vertical-alignment: center; overflow: elide;
+        }
+        detail := Text {
+            x: parent.width - self.width - root.inset; width: min(self.preferred-width, parent.width / 2);
+            height: parent.height;
+            text: root.item.detail; color: Theme.muted; font-size: 11px;
+            horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+            opacity: root.replace-shown ? 0 : 1;
+            animate opacity { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
+        }
+        touch := TouchArea { enabled: !root.item.leaving; clicked => { root.clicked(); } }
+        replace-button := Rectangle {
+            // The file row replaces every result in that file, a line row just its own.
+            x: parent.width - self.width - root.inset; height: parent.height;
+            width: replace-link.width;
+            out property <bool> has-hover: replace-link.has-hover;
+            opacity: root.replace-shown ? 1 : 0;
+            animate opacity { duration: Motion.state; easing: cubic-bezier(0.2, 0, 0, 1); }
+            replace-link := LinkButton {
+                height: parent.height;
+                text: root.item.kind == 3 ? "Replace all" : "Replace";
+                enabled: root.can-replace;
+                clicked => { root.replace(); }
+            }
         }
     }
 }
@@ -505,11 +515,18 @@ export component AppWindow inherits Window {
     private property <int> menu-shown: 1;
     // True for one frame after the status message changes, so it fades in.
     private property <bool> status-fresh;
+    // A picture of the window in the old colours, which fades out over the new
+    // ones when the system theme changes.
+    in-out property <image> theme-veil;
+    private property <bool> veil-fresh;
     changed menu => {
         if root.menu == 0 { root.hover-known = false; hover-timer.running = false; }
         else { root.menu-shown = root.menu; }
     }
     changed status => { root.status-fresh = true; status-timer.running = true; status-timer.restart(); }
+    changed theme-veil => {
+        if root.theme-veil.width > 0 { root.veil-fresh = true; veil-timer.running = true; veil-timer.restart(); }
+    }
     changed font-dialog-open => { if root.font-dialog-open { font-dialog.focus(); } }
     pure function tab-at(x: length, y: length) -> int {
         if y < 4px || y >= 32px { return 0; }
@@ -543,6 +560,7 @@ export component AppWindow inherits Window {
     }
     hover-timer := Timer { interval: 50ms; running: false; triggered => { self.running = false; root.hover-switch(); } }
     status-timer := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.status-fresh = false; } }
+    veil-timer := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.veil-fresh = false; } }
 
     public function toggle-find() { if root.find-open { root.find-open = false; editor.focus(); } else { root.open-find(); } }
     public function open-find() { root.find-open = true; root.menu = 0; root.search-focus-pending = true; root.focus-search-when-shown(); }
@@ -932,10 +950,12 @@ export component AppWindow inherits Window {
             y: (root.menu-shown == 4 ? max(0px, min(root.context-y, root.height - self.height - 4px)) : 36px) - (1 - self.reveal) * 4px;
             width: 260px;
             height: menu-rows.preferred-height;
-            // Moving to a neighbouring menu slides the panel there. Its height
-            // changes at once: animating it would need a rounded clip, which
-            // renders every row through an offscreen layer each frame.
-            animate x { duration: self.reveal > 0.5 ? Motion.quick-in : 0ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+            // Moving to a neighbouring menu slides the panel there and eases its
+            // height to the new menu's. Only while it grows do the new rows reach
+            // past it, so only then does it clip: a rounded clip draws the rows
+            // through an offscreen layer, which is too costly to keep on.
+            animate x, height { duration: self.reveal > 0.5 ? Motion.quick-in : 0ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+            clip: self.height < menu-rows.preferred-height - 0.5px;
             visible: self.reveal > 0;
             // ui-polish §1: radius 16 with 8 padding keeps the 8px rows concentric.
             // A menu hanging from the bar shares its colour, so its top corners
@@ -957,6 +977,7 @@ export component AppWindow inherits Window {
             init => { root.menu-h = self.height; }
             changed height => { root.menu-h = self.height; }
             menu-rows := VerticalLayout {
+                y: 0px; height: self.preferred-height;
                 padding: 8px; spacing: 2px;
                 if root.menu-shown == 1: MenuAction { label: "New"; shortcut: root.keys-for("new", root.shortcut-revision); clicked => { root.action("new"); } }
                 if root.menu-shown == 1: MenuAction { label: "Open…"; shortcut: root.keys-for("open", root.shortcut-revision); clicked => { root.action("open"); } }
@@ -1173,5 +1194,13 @@ export component AppWindow inherits Window {
             }
         }
     }
-
+    // M3 theme change: the whole window cross-fades from the old colours.
+    Image {
+        width: root.width; height: root.height;
+        source: root.theme-veil;
+        image-fit: fill; image-rendering: pixelated;
+        opacity: root.veil-fresh ? 1 : 0;
+        animate opacity { duration: root.veil-fresh ? 0ms : Motion.enter; easing: cubic-bezier(0.2, 0, 0, 1); }
+        visible: self.opacity > 0;
+    }
 }
